@@ -18,12 +18,17 @@ export function manualTransformAt(clip:VideoClip,time:number):Record<TransformPa
   result.opacity=Math.max(0,Math.min(1,result.opacity));
   return result;
 }
-export function transformAt(clip:VideoClip,time:number):Record<TransformParameter,number>{
-  const result=manualTransformAt(clip,time);
-  if(!clip.animation)return result;
-  const offset=animationPoseAt(clip.animation,time);
-  return {x:result.x+offset.x,y:result.y+offset.y,rotation:result.rotation+offset.rotation,
-    scale:result.scale*offset.scale,scaleY:result.scaleY*offset.scale,opacity:result.opacity*offset.opacity};
+export function transformAt(clip:VideoClip,time:number,aspect=1):Record<TransformParameter,number>{
+  let result=manualTransformAt(clip,time);
+  if(clip.animation){
+    const offset=animationPoseAt(clip.animation,time);
+    result={x:result.x+offset.x,y:result.y+offset.y,rotation:result.rotation+offset.rotation,
+      scale:result.scale*offset.scale,scaleY:result.scaleY*offset.scale,opacity:result.opacity*offset.opacity};
+  }
+  const x=(clip.anchorX??.5)-.5,y=(clip.anchorY??.5)-.5;
+  const theta=result.rotation*Math.PI/180,cos=Math.cos(theta),sin=Math.sin(theta);
+  const sx=x*result.scale*(clip.flipX?-1:1),sy=y*result.scaleY*(clip.flipY?-1:1);
+  return {...result,x:result.x+x-(cos*sx-sin*sy/aspect),y:result.y+y-(sin*sx*aspect+cos*sy)};
 }
 
 export function transformEdit(clip:VideoClip,values:Partial<Record<TransformParameter,number>>,time:number,fps:number,auto:boolean):Partial<VideoClip>{

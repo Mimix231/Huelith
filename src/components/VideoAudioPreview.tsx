@@ -5,6 +5,7 @@ import {
 import {isNativeMediaDesktop,type NativeAudioSource} from '../editor/video/native-media';
 import type {VideoPlaybackTransport} from '../editor/video/playback-transport';
 import {AudioSegmentCursor} from '../editor/video/audio-segment-cursor';
+import {mergePreviewAudioSegments} from '../editor/video/preview-audio-plan';
 import VideoLevelMeter,{createVideoMeterBus,MASTER_AUDIO_BUS,type VideoMeterBus} from './VideoLevelMeter';
 
 type Props={
@@ -29,7 +30,10 @@ function outputClock(context:AudioContext){
 }
 
 export default function VideoAudioPreview({plan,sources,time,playing,transport,direction=1,meters:shared,muted=false,onError}:Props){
-  const signature=useMemo(()=>JSON.stringify(plan),[plan]);
+  // A pure split without fades/automation still represents the same audio.
+  // Keep its decoded windows and native mixer session across the edit.
+  const effectivePlan=useMemo(()=>mergePreviewAudioSegments(plan),[plan]);
+  const signature=useMemo(()=>JSON.stringify(effectivePlan),[effectivePlan]);
   const urls=isNativeMediaDesktop()&&plan.every(source=>!source.path.startsWith('browser:'))?emptyUrls:sources;
   const local=useMemo(createVideoMeterBus,[]),meters=shared??local;
   const cache=useRef<PreviewAudioWindows|undefined>(undefined);
@@ -50,7 +54,7 @@ export default function VideoAudioPreview({plan,sources,time,playing,transport,d
   useEffect(()=>{
     if(playing||!plan.length||!cache.current)return;
     const window=cache.current,first=firstSample(Math.round(time*AUDIO_RATE));
-    const timer=setTimeout(()=>{void window.get(first).catch(()=>{});},95);
+    const timer=setTimeout(()=>{void window.get(first).catch(()=>{});},60);
     return()=>clearTimeout(timer);
   },[playing,plan.length,time,signature,urls]);
 
@@ -112,7 +116,9 @@ export default function VideoAudioPreview({plan,sources,time,playing,transport,d
     }
 
     async function run(){
-      const audio=context.current??=new AudioContext({latencyHint:'playback'});
+      // Editors favor responsive transport. Audio is already scheduled ahead,
+      // so the large device buffer requested by 'playback' only delayed Play.
+      const audio=context.current??=new AudioContext({latencyHint:'interactive'});
       if(!volume.current){
         const gain=audio.createGain();
         gain.connect(audio.destination);
@@ -144,28 +150,36 @@ export default function VideoAudioPreview({plan,sources,time,playing,transport,d
       async function refill(){
         if(cancelled)return;
         publishLevels(audio,samples);
-        while(!cancelled&&nextAudioTime-audio.currentTime<2.25){
-          if(!loop&&cursor.nextSample>=end)break;
+        // At most one decoded window per tick. The old unbounded startup loop
+        // could process several full 1-second PCM windows before yielding to
+        // animation, producing an FPS spike just as playback began.
+        if(!cancelled&&nextAudioTime-audio.currentTime<1.5&&(loop||cursor.nextSample<end)){
           const missingAt=cursor.nextSample;
           bufferDeadline=setTimeout(()=>{
             if(!cancelled){
-              transport.holdForAudio(generation,missingAt/AUDIO_RATE);
+              transport.audioBufferExhausted(generation,missingAt/AUDIO_RATE);
               setBuffering(true);
             }
           },Math.max(0,(nextAudioTime-outputClock(audio))*1000));
           const segment=await nextSegment();
           clearTimeout(bufferDeadline);
-          if(cancelled||!segment)break;
-          if(transport.waiting||nextAudioTime<audio.currentTime+.004){
-            nextAudioTime=audio.currentTime+startLead;
-            transport.useAudioClock(generation,(segment.first+segment.offset)/AUDIO_RATE,nextAudioTime,()=>outputClock(audio));
-            setBuffering(false);
+          if(cancelled)return;
+          if(segment){
+            if(transport.waiting||nextAudioTime<audio.currentTime+.004){
+              if(nextAudioTime<outputClock(audio))transport.audioBufferExhausted(generation,missingAt/AUDIO_RATE);
+              nextAudioTime=audio.currentTime+startLead;
+              transport.useAudioClock(generation,(segment.first+segment.offset)/AUDIO_RATE,nextAudioTime,()=>outputClock(audio));
+              setBuffering(false);
+            }
+            schedule(audio,segment);
           }
-          schedule(audio,segment);
         }
         if(!cancelled)timer=setTimeout(()=>{void refill().catch(fail);},45);
       }
-      await refill();
+      // Do not synchronously decode/mix 2–3 more seconds on the same startup
+      // turn as the first video frame. Start the audio clock immediately; the
+      // bounded refill timer works ahead without a multi-window frame spike.
+      if(!cancelled)timer=setTimeout(()=>{void refill().catch(fail);},35);
     }
 
     function fail(error:unknown){

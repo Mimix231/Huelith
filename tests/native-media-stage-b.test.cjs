@@ -68,6 +68,8 @@ function bridgeMock() {
     require:(name)=>{
       if(name==='./export-verification')return {verifyEncodedVideo() {}};
       if(name==='./export-pipeline')return {overlapRenderAndEncode: async()=>{}};
+      if(name==='./export-liveness')return {awaitExportStage:async(_name,operation)=>operation(),captureEncodedFramePreview:()=>undefined};
+      if(name==='./export-fidelity')return {frameSignature:()=>undefined,verifyFirstFrameFidelity:async()=>{}};
       assert.equal(name,'@tauri-apps/api/core');
       return {invoke:(command,args)=>{calls.push({command,args});return Promise.resolve({});}};
     },
@@ -98,7 +100,8 @@ test('frontend preview refuses malformed native video buffers',()=>{
 test('Stage C replaces Stage B diagnostic controls with an actual timeline and native audio export',()=>{
   const app=read('src/components/VideoWorkspace.tsx');
   assert.match(app,/enqueueDelivery/); assert.match(read('src/editor/video/delivery.ts'),/await exportEditedVideo/);
-  assert.match(app,/mixes audible tracks/);
+  assert.match(read('src/editor/video/export-timeline.ts'),/timelineAudioSources\(resolved,args\.range\)/);
+  assert.match(read('src/editor/video/export-timeline.ts'),/audioTrackId===undefined\|\|source\.trackId===args\.audioTrackId/);
   assert.match(app,/placeLibraryMedia/); assert.match(app,/splitClip/);
   assert.match(read('src/App.tsx'),/saveVideoProject/); assert.match(app,/nativeMediaCapabilities/);
   assert.doesNotMatch(app,/exportNativeTestPattern/);

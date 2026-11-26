@@ -13,7 +13,7 @@ import {
   TextFields, Undo, Visibility, VisibilityOff, ZoomIn, ZoomOut, HorizontalRule, CropFree, Tune, ViewSidebar, Gesture, AutoFixHigh, FormatColorFill, BlurOn, WbSunny, Whatshot, MovieFilter, Home,
 } from '@mui/icons-material';
 import { activeLayer, activeTab, useEditor, type EditorStore } from './editor/store';
-import { flattenLayers, validSize, type BlendMode, type Tool, type Workspace } from './editor/types';
+import { createDocument, flattenLayers, layerById, makeRaster, validSize, type BlendMode, type RasterLayer, type Tool, type Workspace } from './editor/types';
 import { scaleShape, shapeBounds, translateShape } from './editor/geometry';
 import { exportImage, exportSvg, importImage, openCreativeProject, openProjectPath, saveBytes, saveProject, writeProjectFile, readProjectFile } from './editor/files';
 import { getRecovery, storeRecovery } from './editor/recovery';
@@ -46,6 +46,11 @@ import {applyDocumentAction, prepareRasterAction, swapRasterSources, transparent
 import AnimationTimeline from './components/AnimationTimeline';
 import CreativeHub from './components/CreativeHub';
 import VideoWorkspace from './components/VideoWorkspace';
+import MusicWorkspace from './components/MusicWorkspace';
+import { isMusicProject, newMusicProject, type MusicProject } from './editor/music/project';
+import { renderMusicWav } from './editor/music/wav-export';
+import { composeMusicSoundtrack, linkedMusicForAsset, pruneLinkedMusicSources } from './editor/music/video-handoff';
+import { forgetMediaUrl, persistLinkedSoundtrack } from './editor/video/media-assets';
 import { bindOpenedDocumentRecentId, isVideoProject, newVideoProject, readRecentSnapshot, recordRecentProject, touchRecentProject, type HubProjectKind, type RecentProject, type VideoProject } from './editor/project-hub';
 import CreativeLab from './components/CreativeLab';
 import BrushStudio from './components/BrushStudio';
@@ -58,6 +63,7 @@ import { exportAnimation } from './editor/animation-export';
 import {exportAnimationMp4} from './editor/animation-video-export';
 import VideoExportDialog from './components/VideoExportDialog';
 import {storeVideoRecovery,readVideoRecovery,clearVideoRecovery,type VideoRecovery} from './editor/video/recovery';
+import {storeMusicRecovery,readMusicRecovery,clearMusicRecovery,type MusicRecovery} from './editor/music/recovery';
 import './styles/app.css';
 import './styles/glass.css';
 import './styles/material.css';
@@ -82,6 +88,7 @@ import './styles/theme-identities.css';
 import './styles/workspace-modern.css';
 import './styles/huelith-hybrid-shell.css';
 import './styles/theme-workspaces.css';
+import './styles/editor-workspaces.css';
 import {THEME_COLLECTIONS,THEME_IDENTITIES,themeVariables} from './settings/theme-catalog';
 
 interface ToolEntry {
@@ -137,12 +144,16 @@ function makeTheme(workspace: Workspace, appearanceMode: AppearanceMode) {
   const {radius,[appearanceMode]:colors}=THEME_IDENTITIES[workspace];
   const [primary,ground,paper]=colors;
   const isLight = appearanceMode === 'light';
+  const foreground=isLight?'#23232f':'#f4f1fa';
+  const subdued=isLight?'#4b4658':'#d6cce6';
+  const line=isLight?'#0003':'#fff3';
   return createTheme({
     palette: {
       mode: isLight ? 'light' : 'dark',
       primary: { main: primary },
       secondary: { main: isLight ? '#435d77' : '#a5bad4' },
       background: {default:ground,paper},
+      text:{primary:foreground,secondary:subdued},
     },
     shape: { borderRadius: radius },
     typography: {
@@ -152,8 +163,10 @@ function makeTheme(workspace: Workspace, appearanceMode: AppearanceMode) {
     },
     components: {
       MuiPaper: { styleOverrides: { root: {
-        colorScheme:appearanceMode,'--hv-surface':ground,'--hv-border':isLight?'#0003':'#fff3',
-        '--hv-quiet':isLight?'#4b4658':'#d6cce6','--accent':primary,
+        ...themeVariables(workspace,appearanceMode),colorScheme:appearanceMode,backgroundColor:paper,backgroundImage:'none',color:foreground,
+        '--panel-bg':paper,'--control-bg':ground,'--text':foreground,'--muted':subdued,'--border':line,
+        '--hv-surface':ground,'--hv-border':line,'--hv-quiet':subdued,'--accent':primary,'--on-accent':isLight?'#fff':'#171a22',
+        '--radius-sm':`${Math.max(3,radius-4)}px`,'--radius-lg':`${radius+6}px`,
       } } },
       MuiButton: {
         styleOverrides: {
@@ -164,6 +177,9 @@ function makeTheme(workspace: Workspace, appearanceMode: AppearanceMode) {
         styleOverrides: { root: { borderRadius: Math.max(3,radius-5) } },
       },
       MuiSlider: { styleOverrides: { root: { paddingTop: 11, paddingBottom: 11 } } },
+      MuiTooltip:{styleOverrides:{tooltip:{background:paper,color:foreground,border:`1px solid ${line}`,boxShadow:'0 5px 18px #0003'}}},
+      MuiMenuItem:{styleOverrides:{root:{borderRadius:Math.max(3,radius-4),marginInline:4,
+        '&.Mui-focusVisible':{outline:`2px solid ${primary}`,outlineOffset:-2}}}},
       MuiMenu: { defaultProps: { slotProps: { paper: { className: 'huelith-popup' } } } },
     },
   });
@@ -649,13 +665,12 @@ function TextContentEditor({ shape, state }: { shape: import('./editor/types').V
   );
 }
 
-function Inspector({ state }: { state: EditorStore }) {
+function Inspector({ state,onCutout }: { state: EditorStore;onCutout:(layer:RasterLayer)=>void }) {
   const inspectorRef = useRef<HTMLElement>(null);
   const [panel, setPanel] = useState<InspectorPanel>('layers');
   const [renameId, setRenameId] = useState<string | null>(null);
   const [preview, setPreview] = useState(100);
   const [fxOpen, setFxOpen] = useState(false);
-  const [cutoutOpen, setCutoutOpen] = useState(false);
   useEffect(() => {
     const openFx = (): void => { setPanel('layers'); setFxClosing(false); setFxOpen(true); };
     window.addEventListener('huelith-open-fx', openFx);
@@ -853,6 +868,8 @@ function Inspector({ state }: { state: EditorStore }) {
               <Button size="small" disabled={!active?.mask || active.locked}
                 onClick={() => active && state.clearLayerMask(active.id)}>Remove mask</Button>
             </div>
+            {active?.type==='raster'&&active.image&&<button type="button" className="huelith-layer-cutout" disabled={active.locked}
+              onClick={()=>onCutout(active)}><AutoFixHigh fontSize="small"/>{active.cutoutMask?'Edit Cutout Mask':'Remove Background'}</button>}
           </section>
         </>
       )}
@@ -890,7 +907,7 @@ function Inspector({ state }: { state: EditorStore }) {
             <strong>Image operations</strong>
             <span>Original image: {active.imageWidth ?? 'native'} × {active.imageHeight ?? 'native'}</span>
             <button type="button" disabled={active.locked || !active.image}
-              onClick={() => setCutoutOpen(true)}>{active.cutoutMask ? 'Edit Cutout Mask' : 'Remove Background'}</button>
+              onClick={() => onCutout(active)}>{active.cutoutMask ? 'Edit Cutout Mask' : 'Remove Background'}</button>
             {active.cutoutMask && <>
               <label><input type="checkbox" checked={active.cutoutMask.enabled}
                 onChange={() => state.toggleCutoutMask(active.id)}/> Show cutout mask</label>
@@ -966,13 +983,6 @@ function Inspector({ state }: { state: EditorStore }) {
         </div>
       )}
 
-      {cutoutOpen && active?.type === 'raster' && <CutoutWorkspace key={active.id} layer={active}
-        onClose={() => setCutoutOpen(false)}
-        onProcess={(data, width, height, editable) => {
-          state.applyCutoutMask(active.id, data, width, height, editable);
-          setCutoutOpen(false);
-        }} />}
-
       {panel === 'history' && (
         <div className="properties-box">
           <div className="property-heading">Editing history</div>
@@ -1008,6 +1018,19 @@ export default function App() {
   const [homeOpen, setHomeOpen] = useState(true);
   const [canResume, setCanResume] = useState(false);
   const [videoProject, setVideoProject] = useState<VideoProject | null>(null);
+  const [frameVideoId,setFrameVideoId]=useState<string>();
+  const frameWorkspace=!!videoProject&&frameVideoId===videoProject.id;
+  const visibleVideo=frameWorkspace?null:videoProject;
+  const [cutoutTarget,setCutoutTarget]=useState<{document:string;layer:string;automatic:boolean}>();
+  const targetLayer=cutoutTarget?.document===doc.id?layerById(doc,cutoutTarget.layer):null;
+  const cutoutLayer=targetLayer?.type==='raster'&&!targetLayer.locked?targetLayer:undefined;
+  useEffect(()=>{
+    if(cutoutTarget&&(doc.id!==cutoutTarget.document||doc.activeLayerId!==cutoutTarget.layer))setCutoutTarget(undefined);
+  },[doc.id,doc.activeLayerId,cutoutTarget]);
+  const [musicProject,setMusicProject]=useState<MusicProject|null>(null);
+  const [musicPath,setMusicPath]=useState<string|undefined>();
+  const [musicSaved,setMusicSaved]=useState(true);
+  const musicCurrent=useRef(musicProject); musicCurrent.current=musicProject;
   const [videoPath, setVideoPath] = useState<string | undefined>();
   const [videoSaved, setVideoSaved] = useState(true);
   const [videoMenu,setVideoMenu]=useState<HTMLElement|null>(null);
@@ -1015,6 +1038,31 @@ export default function App() {
   const videoCurrent=useRef(videoProject);videoCurrent.current=videoProject;
   const [videoRecoveries,setVideoRecoveries]=useState<VideoRecovery[]>([]);
   const [videoRecoveryIndex,setVideoRecoveryIndex]=useState(0);
+  const [musicRecoveries,setMusicRecoveries]=useState<MusicRecovery[]>([]);
+  const [musicRecoveryIndex,setMusicRecoveryIndex]=useState(0);
+  const pendingMusicRecovery=useRef<{project:MusicProject;path?:string}|undefined>(undefined);
+  const musicRecoveryTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  useEffect(()=>{void readMusicRecovery().then(setMusicRecoveries).catch(()=>{});},[]);
+  const flushMusicRecovery=useCallback(()=>{
+    clearTimeout(musicRecoveryTimer.current);musicRecoveryTimer.current=undefined;
+    const pending=pendingMusicRecovery.current;
+    pendingMusicRecovery.current=undefined;
+    if(pending)void storeMusicRecovery(pending.project,pending.path).catch(()=>setNotice('Music recovery storage unavailable; save your composition regularly.'));
+  },[]);
+  useEffect(()=>{
+    const hidden=()=>{if(document.visibilityState==='hidden')flushMusicRecovery();};
+    document.addEventListener('visibilitychange',hidden);
+    return()=>{document.removeEventListener('visibilitychange',hidden);flushMusicRecovery();};
+  },[flushMusicRecovery,musicProject?.id]);
+  useEffect(()=>{
+    if(!musicProject||musicSaved){
+      pendingMusicRecovery.current=undefined;
+      clearTimeout(musicRecoveryTimer.current);musicRecoveryTimer.current=undefined;
+      return;
+    }
+    pendingMusicRecovery.current={project:musicProject,path:musicPath};
+    musicRecoveryTimer.current??=setTimeout(flushMusicRecovery,950);
+  },[musicProject,musicPath,musicSaved,flushMusicRecovery]);
   const pendingVideoRecovery=useRef<{project:VideoProject;path?:string}|undefined>(undefined);
   const videoRecoveryTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
   useEffect(()=>{void readVideoRecovery().then(setVideoRecoveries).catch(()=>{});},[]);
@@ -1040,11 +1088,11 @@ export default function App() {
   },[videoProject,videoPath,videoSaved,flushVideoRecovery]);
   // Protect Stage A video project metadata against browser refresh/close before its first save.
   useEffect(() => {
-    if (!videoProject || videoSaved) return;
+    if ((!videoProject || videoSaved) && (!musicProject || musicSaved)) return;
     const preventLostVideo = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
     window.addEventListener('beforeunload', preventLostVideo);
     return () => window.removeEventListener('beforeunload', preventLostVideo);
-  }, [videoProject, videoSaved]);
+  }, [videoProject, videoSaved, musicProject, musicSaved]);
   const [name, setName] = useState('Untitled artwork');
   const [width, setWidth] = useState(1280);
   const [height, setHeight] = useState(800);
@@ -1108,7 +1156,7 @@ export default function App() {
       const items = event.clipboardData?.items;
       const hasImage = Boolean(items && [...items].some(item => item.type.startsWith('image/')));
       const hasInternal = Boolean(event.clipboardData?.types.includes('application/x-huelith-object'));
-      if (homeOpen || videoProject) return;
+      if (homeOpen || visibleVideo || musicProject || cutoutLayer) return;
       if (hasImage || hasInternal) {
         event.preventDefault();
         void handlePaste(event).then(ok => { if (ok) setNotice('Pasted as editable layer'); }).catch(handleError);
@@ -1120,7 +1168,7 @@ export default function App() {
       }
     };
     const receiveCopy = (event: ClipboardEvent): void => {
-      if (homeOpen || videoProject) return;
+      if (homeOpen || visibleVideo || musicProject || cutoutLayer) return;
       const target = event.target as HTMLElement | null;
       if (target?.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName ?? '')) return;
       event.preventDefault();
@@ -1129,14 +1177,14 @@ export default function App() {
       }).catch(handleError);
     };
     const drop = (event: DragEvent): void => {
-      if (homeOpen || videoProject) return;
+      if (homeOpen || visibleVideo || musicProject || cutoutLayer) return;
       if (!event.dataTransfer?.files.length) return;
       event.preventDefault();
       const file = [...event.dataTransfer.files].find(item => item.type.startsWith('image/'));
       if (file) void insertImage(file, file.name).then(ok => { if (ok) setNotice('Image dropped onto canvas'); }).catch(handleError);
     };
     const dragOver = (event: DragEvent): void => {
-      if (homeOpen || videoProject) return;
+      if (homeOpen || visibleVideo || musicProject || cutoutLayer) return;
       if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
     };
     window.addEventListener('paste', receivePaste);
@@ -1151,17 +1199,17 @@ export default function App() {
       window.removeEventListener('drop', drop);
       window.removeEventListener('dragover', dragOver);
     };
-  }, [homeOpen, videoProject]);
+  }, [homeOpen, visibleVideo, musicProject, cutoutLayer]);
 
   useEffect(() => {
     function handleKey(event: KeyboardEvent): void {
       const target = event.target as HTMLElement | null;
       if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
-      if (document.querySelector('[role="dialog"]:not(#huelith-fx-studio), [role="menu"]')) return;
+      if (document.querySelector('[role="dialog"]:not(#huelith-fx-studio), [role="menu"], [data-huelith-cutout]')) return;
       const modifier = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
       const current = useEditor.getState();
-      if ((homeOpen || videoProject) && !(modifier && (key === 'n' || key === 'o' || key === 's'))) return;
+      if ((homeOpen || visibleVideo || musicProject) && !(modifier && (key === 'n' || key === 'o' || key === 's'))) return;
 
       if (modifier) {
         switch (key) {
@@ -1171,11 +1219,11 @@ export default function App() {
             return;
           case 'o':
             event.preventDefault();
-            if (videoProject && !homeOpen) { void openVideoFile().catch(handleError); } else { openImageFromHome(); }
+            if ((visibleVideo || musicProject) && !homeOpen) { void openVideoFile().catch(handleError); } else { openImageFromHome(); }
             return;
           case 's':
             event.preventDefault();
-            if (videoProject) { void saveVideoProject().catch(handleError); } else if (!homeOpen) { guarded(saveProject(event.shiftKey), 'Project saved'); }
+            if (musicProject) { void saveMusicProject(event.shiftKey).catch(handleError); } else if (visibleVideo) { void saveVideoProject(event.shiftKey).catch(handleError); } else if (!homeOpen) { guarded(saveProject(event.shiftKey), 'Project saved'); }
             return;
           case 'z':
             event.preventDefault();
@@ -1216,7 +1264,7 @@ export default function App() {
         return;
       }
 
-      if (homeOpen || videoProject) return;
+      if (homeOpen || visibleVideo) return;
       if (key === 'tab' && target?.tagName === 'CANVAS') {
         event.preventDefault();
         current.setFocusMode(!current.focusMode);
@@ -1238,7 +1286,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [shortcuts, homeOpen, videoProject]);
+  }, [shortcuts, homeOpen, visibleVideo, musicProject]);
 
   useEffect(() => {
     let mounted = true;
@@ -1268,11 +1316,17 @@ export default function App() {
   }, [state.tabs]);
 
   function canReplaceVideo(): boolean {
+    if (musicProject && !musicSaved && !window.confirm('This music project has not been saved. Discard it and open another project?')) return false;
     return !videoProject || videoSaved || window.confirm('This video project has not been saved. Discard it and open another project?');
   }
 
   function startNew(kind: HubProjectKind): void {
     if (!canReplaceVideo()) return;
+    if (kind === 'music') {
+      setMusicProject(newMusicProject()); setMusicPath(undefined); setMusicSaved(false);
+      setVideoProject(null); setVideoSaved(true); setHomeOpen(false); setCanResume(true);
+      setNotice('New music composition created'); return;
+    }
     setNewAnimation(kind === 'animation');
     setNewVideo(kind === 'video');
     setName(kind === 'image' ? 'Untitled artwork' : kind === 'animation' ? 'Untitled animation' : 'Untitled video');
@@ -1286,7 +1340,8 @@ export default function App() {
     if (!canReplaceVideo()) return;
     void openCreativeProject().then(result => {
       if (!result) return;
-      setVideoProject(result.video ?? null); setVideoPath(result.path); setVideoSaved(true);
+      setVideoProject(result.video ?? null); setVideoPath(result.video ? result.path : undefined); setVideoSaved(true);
+      setMusicProject(result.music ?? null); setMusicPath(result.music ? result.path : undefined); setMusicSaved(true);
       setHomeOpen(false); setCanResume(true); setNotice('Project opened');
     }).catch(handleError);
   }
@@ -1299,17 +1354,18 @@ export default function App() {
     if (!result) return;
     setVideoProject(result.video ?? null);
     setVideoPath(result.video ? result.path : undefined);
+    setMusicProject(result.music ?? null); setMusicPath(result.music ? result.path : undefined); setMusicSaved(true);
     setVideoSaved(true);
     setHomeOpen(false);
     setCanResume(true);
     setNotice(`Opened ${result.kind} project`);
   }
 
-  async function saveVideoProject(): Promise<boolean> {
+  async function saveVideoProject(saveAs = false): Promise<boolean> {
     if (!videoProject) return false;
     const updated: VideoProject = { ...videoProject, updatedAt: new Date().toISOString() };
     const bytes = new TextEncoder().encode(JSON.stringify(updated, null, 2));
-    let path = videoPath;
+    let path = saveAs ? undefined : videoPath;
     if (path && /\.huelith$/i.test(path) && '__TAURI_INTERNALS__' in window) {
       await writeProjectFile(path, bytes);
     } else {
@@ -1343,27 +1399,109 @@ export default function App() {
     return unchanged;
   }
 
+  /** Preserve the MIDI arrangement as an editable source, while producing an
+   * ordinary WAV asset that the existing high-speed video engine can use. */
+  async function sendMusicToVideo(authoring: MusicProject): Promise<void> {
+    if (!isMusicProject(authoring)) throw new Error('The music project is invalid.');
+    const wav = await renderMusicWav(authoring, { bits: 16, sampleRate: 48000 });
+    const filename = `${authoring.name.replace(/[\\/:*?"<>|]/g, '_') || 'Huelith Music'}.wav`;
+    const durationSeconds = (wav.byteLength - 44) / (48000 * 2 * 2);
+    const desktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    let path: string;
+    if (desktop) {
+      const chosen = await saveBytes(wav, filename, 'audio/wav', [{ name: 'WAV Audio', extensions: ['wav'] }]);
+      if (!chosen) throw new Error('Soundtrack transfer was cancelled.');
+      path = chosen;
+    } else {
+      // Browser video files are session-backed; export an independent WAV so the
+      // composition can be reimported if the session is later closed.
+      path = `browser:${crypto.randomUUID()}/${filename}`;
+      await saveBytes(wav, filename, 'audio/wav', [{ name: 'WAV Audio', extensions: ['wav'] }]);
+    }
+    const target = videoProject ?? newVideoProject(`${authoring.name} Video`, 1920, 1080, 60);
+    const result = composeMusicSoundtrack(target, authoring, path, durationSeconds, 16, 48000);
+    let browserCacheWarning = false;
+    if (!desktop) {
+      // Replacing a rendered soundtrack must invalidate the prior blob URL.
+      forgetMediaUrl(result.assetId);
+      const persisted = await persistLinkedSoundtrack(result.assetId, new File([new Uint8Array(wav)], filename, { type: 'audio/wav' }));
+      browserCacheWarning = !persisted;
+    }
+    setVideoProject(result.project);
+    setVideoSaved(false);
+    setMusicProject(null);
+    setHomeOpen(false);
+    setCanResume(true);
+    setNotice(browserCacheWarning ? 'Soundtrack sent, but browser storage is full. Keep the downloaded WAV to relink it later.' :
+      result.created ? 'Composition added to Video Editor as an editable soundtrack.' :
+      'Linked soundtrack updated. Your Video Editor clip edits are preserved.');
+  }
+
+  function editLinkedMusic(assetId: string): void {
+    if (!videoProject) return;
+    const linked = linkedMusicForAsset(videoProject, assetId);
+    if (!linked) return;
+    setMusicProject(structuredClone(linked.project));
+    setMusicPath(undefined);
+    setMusicSaved(true);
+    setHomeOpen(false);
+    setNotice('Editing linked Music Studio composition. Send it back to Video Editor to update the soundtrack.');
+  }
+
+  async function saveMusicProject(saveAs = false): Promise<boolean> {
+    if (!musicProject) return false;
+    const original = musicProject;
+    const updated: MusicProject = { ...original, updatedAt: new Date().toISOString() };
+    if (!isMusicProject(updated)) throw new Error('The music composition contains invalid notes or settings. No existing project file was changed.');
+    const bytes = new TextEncoder().encode(JSON.stringify(updated, null, 2));
+    let path = saveAs ? undefined : musicPath;
+    if (path && /\.huelith$/i.test(path) && '__TAURI_INTERNALS__' in window) {
+      await writeProjectFile(path, bytes);
+    } else {
+      const chosen = await saveBytes(bytes, `${updated.name.replace(/[^\w .-]/g,'_')}.huelith`, 'application/json',
+        [{ name: 'Huelith project', extensions: ['huelith'] }]);
+      if (!chosen) return false;
+      path = '__TAURI_INTERNALS__' in window ? chosen : undefined;
+    }
+    const unchanged = musicCurrent.current === original;
+    const sameProject = musicCurrent.current?.id === original.id;
+    if (sameProject) setMusicPath(path);
+    if (unchanged) {
+      setMusicProject(updated); setMusicSaved(true);
+      await clearMusicRecovery(updated.id).catch(error=>console.warn('Music recovery cleanup failed',error));
+      setMusicRecoveries(items=>items.filter(item=>item.project.id!==updated.id));
+    }
+    await recordRecentProject(updated, path).catch(console.warn);
+    setNotice(unchanged ? 'Music project saved' : 'Saved snapshot; recent edits still need saving');
+    return unchanged;
+  }
+
   async function openRecent(entry: RecentProject): Promise<void> {
     if (!canReplaceVideo()) return;
     try {
       if (entry.path && '__TAURI_INTERNALS__' in window) {
-        if (entry.kind === 'video') {
+        if (entry.kind === 'music') {
+          const parsed: unknown = JSON.parse(await readProjectFile(entry.path));
+          if (!isMusicProject(parsed)) throw new Error('The recent music project is invalid.');
+          setMusicProject(parsed); setMusicPath(entry.path); setVideoProject(null);
+        } else if (entry.kind === 'video') {
           const parsed: unknown = JSON.parse(await readProjectFile(entry.path));
           if (!isVideoProject(parsed)) throw new Error('The recent video project is invalid.');
-          setVideoProject(parsed); setVideoPath(entry.path);
+          setVideoProject(parsed); setVideoPath(entry.path); setMusicProject(null);
         } else {
           await openProjectPath(entry.path);
-          setVideoProject(null);
+          setVideoProject(null); setMusicProject(null);
         }
       } else if (entry.snapshot) {
         const project = await readRecentSnapshot(entry.id);
         if (!project) throw new Error('The recent project snapshot is unavailable. Use Open project to select your saved file.');
-        if (isVideoProject(project)) { setVideoProject(project); setVideoPath(undefined); }
-        else { useEditor.getState().openDoc(project); bindOpenedDocumentRecentId(activeTab(useEditor.getState()).doc.id, entry.id); setVideoProject(null); }
+        if (isVideoProject(project)) { setVideoProject(project); setVideoPath(undefined); setMusicProject(null); }
+        else if (isMusicProject(project)) { setMusicProject(project); setMusicPath(undefined); setVideoProject(null); }
+        else { useEditor.getState().openDoc(project); bindOpenedDocumentRecentId(activeTab(useEditor.getState()).doc.id, entry.id); setVideoProject(null); setMusicProject(null); }
       } else {
         throw new Error('This project cannot be reopened automatically. Use Open project to choose its saved file.');
       }
-      setVideoSaved(true);
+      setVideoSaved(true); setMusicSaved(true);
       touchRecentProject(entry.id);
       setHomeOpen(false); setCanResume(true); setNotice(`Opened ${entry.name}`);
     } catch (error) { handleError(error); }
@@ -1378,12 +1516,12 @@ export default function App() {
       handleError(new Error('Frame rate must be between 1 and 120 fps.')); return;
     }
     if (newVideo) {
-      setVideoProject(newVideoProject(name, width, height, videoFps));
+      setVideoProject(newVideoProject(name, width, height, videoFps)); setMusicProject(null);
       setVideoPath(undefined); setVideoSaved(false);
     } else {
       state.newDoc(name, width, height, background, newAnimation);
       if (newAnimation) state.setAnimationFps(videoFps);
-      setVideoProject(null);
+      setVideoProject(null); setMusicProject(null);
     }
     setNewOpen(false);
     setHomeOpen(false);
@@ -1579,14 +1717,43 @@ export default function App() {
     return false;
   }
 
-  const studioProject=homeOpen?null:videoProject;
+  function editVideoFrame(frame:{name:string;data:string;width:number;height:number}){
+    if(!visibleVideo)return;
+    if(!validSize(frame.width,frame.height)){setErrorText('This frame is larger than the Image Editor supports.');return;}
+    const image=createDocument(frame.name,frame.width,frame.height,'transparent');
+    const layer={...makeRaster('Composited video frame'),image:frame.data,imageWidth:frame.width,imageHeight:frame.height};
+    image.layers=[layer];image.activeLayerId=layer.id;
+    useEditor.getState().openDoc(image);
+    setFrameVideoId(visibleVideo.id);setNotice('Opened the playhead frame as an image document.');
+  }
+
+  const studioProject=homeOpen?null:visibleVideo;
+  const musicStudioProject=homeOpen?null:musicProject;
   const studioStyle=themeVariables(state.workspace,state.appearanceMode);
   return (
     <ThemeProvider theme={theme}>
-      <div className={`app ${`${studioProject?'is-video-studio ':''}theme-${state.workspace} tone-${state.appearanceMode}`} ${state.focusMode ? 'focus-mode' : ''}`}
+      <div className={`app ${`${studioProject?'is-video-studio ':musicStudioProject?'is-music-studio ':!homeOpen?'is-image-workspace ':''}theme-${state.workspace} tone-${state.appearanceMode}`} ${state.focusMode ? 'focus-mode' : ''}`}
         style={studioStyle as CSSProperties}>
 
-        {studioProject?<header className="titlebar hv-studio-titlebar" data-tauri-drag-region>
+        {musicStudioProject?<header className="titlebar hv-studio-titlebar" data-tauri-drag-region>
+          <button className="hv-studio-brand" onClick={event=>setVideoMenu(event.currentTarget)}>Huelith</button>
+          <span className="hv-title-divider"/>
+          <span className="hv-studio-project" data-tauri-drag-region>{musicStudioProject.name} · Music Studio</span>
+          {musicSaved?<span className="hv-studio-save"><CheckCircleOutline/> Saved</span>:<button className="hv-studio-save is-dirty" onClick={()=>void saveMusicProject().catch(handleError)}>Unsaved</button>}
+          <div className="titlebar-drag-space" data-tauri-drag-region/>
+          <div className="hv-studio-window-actions">
+            <button className="hv-studio-theme-button" title="Choose Huelith theme" onClick={event=>setThemeAnchor(event.currentTarget)}><Palette fontSize="small"/> Themes</button>
+            <Button variant="contained" startIcon={<Save/>} onClick={()=>void saveMusicProject().catch(handleError)}>Save composition</Button>
+            <WindowControls extraDirty={!musicSaved} onSaveExtra={saveMusicProject}/>
+          </div>
+          <Menu anchorEl={videoMenu} open={!!videoMenu} onClose={()=>setVideoMenu(null)}>
+            <MenuItem onClick={()=>{setVideoMenu(null);setHomeOpen(true);}}>Home</MenuItem>
+            <MenuItem onClick={()=>{setVideoMenu(null);void openVideoFile().catch(handleError);}}>Open project</MenuItem>
+            <MenuItem onClick={()=>{setVideoMenu(null);void saveMusicProject().catch(handleError);}}>Save project</MenuItem>
+            <MenuItem onClick={()=>{setVideoMenu(null);void saveMusicProject(true).catch(handleError);}}>Save project as… (Ctrl+Shift+S)</MenuItem>
+            <MenuItem onClick={()=>{setVideoMenu(null);setSettingsOpen(true);}}>Settings</MenuItem>
+          </Menu>
+        </header>:studioProject?<header className="titlebar hv-studio-titlebar" data-tauri-drag-region>
           <button type="button" className="hv-studio-brand" aria-label="Huelith project menu" aria-expanded={!!videoMenu}
             onClick={event=>setVideoMenu(event.currentTarget)}>Huelith</button>
           <span className="hv-title-divider"/>
@@ -1605,6 +1772,7 @@ export default function App() {
               onClick={event=>setThemeAnchor(themeAnchor?null:event.currentTarget)}>
               <Palette fontSize="small"/><span>Themes</span>
             </button>
+            <Button className="huelith-video-publishing" onClick={()=>window.dispatchEvent(new Event('huelith-video-publishing'))}>Publishing</Button>
             <Button className="huelith-video-export" variant="contained" startIcon={<IosShare/>}
               onClick={()=>window.dispatchEvent(new Event('huelith-video-export'))}>Export</Button>
             <span className="hv-title-divider"/>
@@ -1614,6 +1782,7 @@ export default function App() {
             <MenuItem onClick={()=>{setVideoMenu(null);setHomeOpen(true);}}>Home</MenuItem>
             <MenuItem onClick={()=>{setVideoMenu(null);void openVideoFile().catch(handleError);}}>Open project</MenuItem>
             <MenuItem onClick={()=>{setVideoMenu(null);void saveVideoProject().catch(handleError);}}>Save project</MenuItem>
+            <MenuItem onClick={()=>{setVideoMenu(null);void saveVideoProject(true).catch(handleError);}}>Save project as… (Ctrl+Shift+S)</MenuItem>
             <MenuItem onClick={()=>{setVideoMenu(null);setSettingsOpen(true);}}>Settings</MenuItem>
           </Menu>
         </header>:<header className="titlebar" data-tauri-drag-region>
@@ -1624,7 +1793,8 @@ export default function App() {
           </div>
           <div className="title-actions">
             <button className="hub-home-return" type="button" onClick={() => { setHomeOpen(true); setNewOpen(false); setMenuAnchor(null); setCanvasMenu(null); setActionMode(null); setMemeOpen(false); }} aria-label="Open Huelith Home"><Home fontSize="small" /> Home</button>
-            {!homeOpen && !videoProject && <nav className="huelith-command-bar" aria-label="Huelith commands">
+            {frameWorkspace&&!homeOpen&&<Button size="small" onClick={()=>setFrameVideoId(undefined)}>Back to timeline</Button>}
+            {!homeOpen && !visibleVideo && <nav className="huelith-command-bar" aria-label="Huelith commands">
               {Object.keys(MENUS).map(category => (
                 <button type="button" className={`command-menu-trigger ${menuAnchor?.category === category ? 'active' : ''}`}
                   aria-expanded={menuAnchor?.category === category} key={category}
@@ -1632,11 +1802,11 @@ export default function App() {
                     ? null : { category, element: event.currentTarget })}>{category}</button>
               ))}
             </nav>}
-            {!homeOpen && !videoProject && <button type="button" className="huelith-create-launcher" onClick={() => setMemeOpen(true)}
+            {!homeOpen && !visibleVideo && <button type="button" className="huelith-create-launcher" onClick={() => setMemeOpen(true)}
               aria-label="Open Huelith Meme Creator" title="Open Meme Creator">
               <MovieFilter aria-hidden="true" fontSize="small"/><span>Meme Creator</span><span className="huelith-create-key">✦</span>
             </button>}
-            {!homeOpen && !videoProject && <><span className="title-sep" />
+            {!homeOpen && !visibleVideo && <><span className="title-sep" />
             <ActionIcon title="Undo (Ctrl+Z)" onClick={state.undo} disabled={!tab.past.length}><Undo fontSize="small" /></ActionIcon>
             <ActionIcon title="Redo (Ctrl+Y)" onClick={state.redo} disabled={!tab.future.length}><Redo fontSize="small" /></ActionIcon>
             <Button variant="contained" size="small" startIcon={<Save />}
@@ -1648,7 +1818,7 @@ export default function App() {
           <div className="title-right">
             <span className="live-dot" />
             <span>Free & open source</span>
-            {!homeOpen && !videoProject && <><ActionIcon title="Toggle left tools" onClick={() => state.setToolsOpen(!state.toolsOpen)}><MenuIcon fontSize="small" /></ActionIcon>
+            {!homeOpen && !visibleVideo && <><ActionIcon title="Toggle left tools" onClick={() => state.setToolsOpen(!state.toolsOpen)}><MenuIcon fontSize="small" /></ActionIcon>
             <ActionIcon title="Toggle inspector" onClick={() => state.setInspectorOpen(!state.inspectorOpen)}><ViewSidebar fontSize="small" /></ActionIcon>
             <ActionIcon title="Focus mode (Tab on canvas)" active={state.focusMode}
               onClick={() => state.setFocusMode(!state.focusMode)}><FlipToFront fontSize="small" /></ActionIcon>
@@ -1658,13 +1828,36 @@ export default function App() {
             <ActionIcon title="Choose appearance"  onClick={event => {
               setThemeAnchor(event.currentTarget);
             }}><Palette fontSize="small" /></ActionIcon>
-            {!homeOpen && !videoProject && <ActionIcon title="Huelith Originals · Create and animate" onClick={() => state.setCreativePanelOpen(!state.creativePanelOpen)}>
+            {!homeOpen && !visibleVideo && <ActionIcon title="Huelith Originals · Create and animate" onClick={() => state.setCreativePanelOpen(!state.creativePanelOpen)}>
               <AutoAwesome fontSize="small" />
             </ActionIcon>}
-            <WindowControls extraDirty={Boolean(videoProject && !videoSaved)} onSaveExtra={saveVideoProject} />
+            <WindowControls extraDirty={Boolean((videoProject && !videoSaved) || (musicProject && !musicSaved))} onSaveExtra={musicProject ? saveMusicProject : saveVideoProject} />
           </div>
         </header>}
 
+        {homeOpen&&musicRecoveries.length>0&&<Alert severity="info" action={<>
+          <Button onClick={()=>{
+            if(!canReplaceVideo())return;
+            const recovery=musicRecoveries[musicRecoveryIndex]??musicRecoveries[0];
+            setMusicProject(structuredClone(recovery.project));setMusicPath(recovery.path);
+            setMusicSaved(false);setVideoProject(null);setVideoSaved(true);setHomeOpen(false);setCanResume(true);
+            setMusicRecoveries(items=>items.filter(item=>item.project.id!==recovery.project.id));setMusicRecoveryIndex(0);
+            setNotice('Unsaved Music Studio composition restored. Save the project to keep these edits.');
+          }}>Restore music</Button>
+          <Button onClick={()=>{
+            const recovery=musicRecoveries[musicRecoveryIndex]??musicRecoveries[0];
+            void clearMusicRecovery(recovery.project.id).catch(handleError);
+            setMusicRecoveries(items=>items.filter(item=>item.project.id!==recovery.project.id));setMusicRecoveryIndex(0);
+          }}>Dismiss music recovery</Button>
+        </>}>
+          Unsaved Music Studio recovery{' '}
+          <select aria-label="Music recovery version" value={Math.min(musicRecoveryIndex,musicRecoveries.length-1)}
+            onChange={event=>setMusicRecoveryIndex(Number(event.target.value))}>
+            {musicRecoveries.map((item,index)=><option key={`${item.project.id}-${item.savedAt}`} value={index}>
+              {item.project.name} · {new Date(item.savedAt).toLocaleString()}{item.version?' · Earlier version':''}
+            </option>)}
+          </select>
+        </Alert>}
         {homeOpen&&videoRecoveries.length>0&&<Alert severity="info" action={<><Button onClick={()=>{
           if(!canReplaceVideo())return;
           const recovery=videoRecoveries[videoRecoveryIndex]??videoRecoveries[0];
@@ -1682,11 +1875,16 @@ export default function App() {
             </option>)}
           </select>
         </Alert>}
+        {!homeOpen&&!musicProject&&videoProject&&<div className="huelith-video-surface" hidden={frameWorkspace}>
+          <VideoWorkspace project={videoProject} active={!frameWorkspace} onEditFrame={editVideoFrame}
+            onHistoryChange={setVideoHistory} onEditLinkedMusic={editLinkedMusic} onChange={next=>{setVideoProject(pruneLinkedMusicSources(next));setVideoSaved(false);}}
+            onOpenCopy={next=>{setVideoProject(next);setVideoPath(undefined);setVideoSaved(false);}}/>
+        </div>}
         {homeOpen ? <CreativeHub onCreate={startNew} onOpen={openImageFromHome}
           onResume={canResume ? () => setHomeOpen(false) : undefined}
           onOpenRecent={entry => { void openRecent(entry); }} onOpenVideo={() => { void openVideoFile().catch(handleError); }}/>
-        : videoProject ? <VideoWorkspace project={videoProject} onHistoryChange={setVideoHistory} onChange={next => { setVideoProject(next); setVideoSaved(false); }}
-          onOpenCopy={next=>{setVideoProject(next);setVideoPath(undefined);setVideoSaved(false);}}/>
+        : musicProject ? <MusicWorkspace project={musicProject} onChange={next=>{setMusicProject(next);setMusicSaved(false);}} onSendToVideo={sendMusicToVideo} onSaveAs={()=>saveMusicProject(true)}/>
+        : visibleVideo ? null
         : <>
         <DocumentTabs state={state} openNew={() => startNew('image')} />
         <div className="editor-grid">
@@ -1695,8 +1893,16 @@ export default function App() {
             {(state.tool === 'gradient' || (() => { const layer = activeLayer(state); return layer?.type === 'gradient' || layer?.type === 'vector' && layer.shapes.some(shape => shape.kind === 'gradient' && shape.id === state.selectedShapeId); })())
               ? <GradientDesignerToolbar state={state} /> : <ContextToolbar state={state} />}
             <div className="creative-canvas-region">
-              <Canvas onError={handleError} />
-              <CreativeLab />
+              {cutoutLayer&&cutoutTarget?<CutoutWorkspace key={`${doc.id}:${cutoutLayer.id}`} layer={cutoutLayer} inline automatic={cutoutTarget.automatic}
+                onClose={()=>setCutoutTarget(undefined)} onProcess={(data,width,height,editable)=>{
+                  const editor=useEditor.getState(),current=activeTab(editor).doc;
+                  const layer=layerById(current,cutoutLayer.id);
+                  if(current.id!==cutoutTarget.document||layer?.type!=='raster'||layer.image!==cutoutLayer.image||layer.locked){
+                    handleError('The source layer changed. Reopen Remove Background to edit the current layer.');return;
+                  }
+                  editor.applyCutoutMask(layer.id,data,width,height,editable);setCutoutTarget(undefined);setNotice('Applied editable subject mask.');
+                }}/>:
+                <><Canvas onError={handleError}/><CreativeLab/></>}
             </div>
             {!state.focusMode && <AnimationTimeline />}
             <footer className="statusbar">
@@ -1709,7 +1915,7 @@ export default function App() {
               </div>
             </footer>
           </main>
-          {state.inspectorOpen && !state.focusMode && <Inspector state={state} />}
+          {state.inspectorOpen && !state.focusMode && <Inspector state={state} onCutout={layer=>setCutoutTarget({document:doc.id,layer:layer.id,automatic:!layer.cutoutMask})}/>}
         </div></>}
 
 
@@ -1755,7 +1961,8 @@ export default function App() {
         </Dialog>
 
         <Menu anchorEl={menuAnchor?.element ?? null} open={Boolean(menuAnchor)}
-          onClose={() => setMenuAnchor(null)} slotProps={{ paper: { className: `command-menu-popup theme-${state.workspace} tone-${state.appearanceMode}` } }}>
+          onClose={() => setMenuAnchor(null)} slotProps={{ paper: { className: `command-menu-popup theme-${state.workspace} tone-${state.appearanceMode}`,
+            style:studioStyle as CSSProperties } }}>
           {menuAnchor && MENUS[menuAnchor.category]?.map((section, index) => (
             <div key={section.heading}>
               {index > 0 && <Divider />}

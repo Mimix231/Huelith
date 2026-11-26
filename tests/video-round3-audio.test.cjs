@@ -12,6 +12,8 @@ function load(relative,dependencies={}){
   assert.equal(code.diagnostics?.filter(d=>d.category===ts.DiagnosticCategory.Error).length??0,0);
   const result={exports:{}};
   new Function('module','exports','require',code.outputText)(result,result.exports,name=>{
+    if(name==='../fonts'&&relative==='src/editor/video/text-renderer.ts')return {fontCssFamily:family=>`"${family}", sans-serif`,fontEmojiCssFamily:family=>`"${family}", "Segoe UI Emoji", sans-serif`};
+    if(name==='../emoji'&&relative==='src/editor/video/text-renderer.ts')return load('src/editor/emoji.ts');
     if(!(name in dependencies))throw Error(`Unexpected import ${name} in ${relative}`);
     return dependencies[name];
   });
@@ -113,6 +115,8 @@ function audioHarness(plan,urls,bufferByUrl){
     },
     './native-media':{isNativeMediaDesktop:()=>false},
     './audio-segment-cursor':{AUDIO_PREVIEW_RATE:48_000,AUDIO_PREVIEW_WINDOW:48_000},
+    './audio-dynamics':load('src/editor/video/audio-dynamics.ts',{}),
+    './time-stretch':load('src/editor/video/time-stretch.ts'),
   });
   const windows=new reader.PreviewAudioWindows(plan,urls);
   windows.decode=async url=>bufferByUrl[url];
@@ -121,6 +125,17 @@ function audioHarness(plan,urls,bufferByUrl){
 function buffer(left,right=left){
   return {sampleRate:48_000,numberOfChannels:2,getChannelData(index){return index?right:left;}};
 }
+
+test('browser preview retains a 440 Hz tone at 2x Maintain Pitch',async()=>{
+  const tone=Float32Array.from({length:96000},(_,sample)=>.4*Math.sin(sample*2*Math.PI*440/48000));
+  const reader=audioHarness([{id:'clip',assetId:'tone',path:'browser:tone',start:0,sourceIn:0,duration:1,rate:2,
+    volume:1,maintainPitch:true}],{tone:'mem:tone'},{'mem:tone':buffer(tone)});
+  try{
+    const {samples}=await reader.get(0);let cycles=0;
+    for(let frame=4800;frame<43200;frame++)if(samples[(frame-1)*2]<0&&samples[frame*2]>=0)cycles++;
+    assert.ok(Math.abs(cycles/.8-440)<4);
+  }finally{reader.close();}
+});
 const audioSource=(id,patch={})=>({id,assetId:id,path:`${id}.wav`,start:0,sourceIn:0,duration:2,
   volume:1,fadeIn:0,fadeOut:0,required:true,trackId:id,...patch});
 const value=(window,sample=0,ch=0)=>window.samples[sample*2+ch]/32767;
@@ -181,6 +196,7 @@ test('ranged WAV and hybrid MP4 retain one audio rebase, not two, and preserve p
   const captured=[];
   const exporter=load('src/editor/video/export-timeline.ts',{
     './timeline':{durationOf:()=>15},
+    './export-ranges':require('./helpers/load-typescript.cjs').loadTypeScript(path.resolve(__dirname,'../src/editor/video/export-ranges.ts')),
     './native-media':{exportNativeWav:async settings=>{captured.push(['wav',settings]);return {outputPath:'mixed.wav'};}},
     './native-timeline-export':{prepareNativeTimelinePlan:async()=>({}),exportNativeTimeline:async()=>({})},
     './hybrid-timeline-export':{

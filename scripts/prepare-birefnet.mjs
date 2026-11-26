@@ -16,6 +16,11 @@ const root=resolve('src-tauri/resources/models/birefnet');
 const model=resolve(root,'model.onnx');
 const licenseFiles=[resolve(root,'LICENSE'),resolve(root,'LICENSE.txt')];
 const runtimeDirs=[resolve('node_modules/onnxruntime-web/dist'),resolve('node_modules/@huggingface/transformers/node_modules/onnxruntime-web/dist')];
+const nativeRuntime=resolve('node_modules/onnxruntime-node/bin/napi-v3/win32/x64');
+const nativeChecksums={
+  'onnxruntime.dll':'cf96b2b7de5328adafe79f9b1d818abdc04931cbcb39c6a6c9ae2ddc872ef63b',
+  'DirectML.dll':'9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1',
+};
 const sha256=file=>new Promise((yes,no)=>{
   const hash=createHash('sha256');
   const stream=createReadStream(file);
@@ -45,6 +50,12 @@ export async function verifyBirefnetResources({dist=false}={}){
     resolve('third-party-licenses/transformers-js-APACHE-2.0.txt')].find(existsSync);
   if(!runtimeNotice||!transformersNotice)
     throw Error('Required ONNX Runtime or Transformers.js license notice missing.');
+  if(process.platform==='win32'){
+    for(const [name,checksum] of Object.entries(nativeChecksums)){
+      if(!existsSync(resolve(nativeRuntime,name)))throw Error(`Missing native BiRefNet runtime ${name}. Run npm ci first.`);
+      if(await sha256(resolve(nativeRuntime,name))!==checksum)throw Error(`Unexpected native BiRefNet runtime checksum for ${name}.`);
+    }
+  }
   if(dist){
     const packaged=resolve('dist/models/birefnet/onnx/model.onnx');
     if(!existsSync(packaged)||statSync(packaged).size!==MODEL_BYTES)throw Error('Built frontend does not contain the full BiRefNet model.');

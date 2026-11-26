@@ -24,7 +24,7 @@ export const BLEND_MODES = ['source-over','multiply','screen','overlay','darken'
 export type ClipBlendMode = typeof BLEND_MODES[number];
 export interface CropRegion {x:number;y:number;width:number;height:number}
 export interface CaptionWord {text:string;start:number;end:number}
-export interface ClipCaption {source:'manual'|'srt'|'vtt'|'speech';words?:CaptionWord[];highlight?:string}
+export interface ClipCaption {source:'manual'|'srt'|'vtt'|'speech';words?:CaptionWord[];highlight?:string;needsReview?:boolean}
 const finite=(n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n);
 export function validTextStyle(value:unknown):value is VideoTextStyle{
   if(!value||typeof value!=='object'||Array.isArray(value))return false;

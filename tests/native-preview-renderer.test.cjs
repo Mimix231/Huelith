@@ -57,7 +57,8 @@ test('obsolete manifest removes only explicit legacy compositor modules',()=>{
   const manifest=JSON.parse(read('scripts/obsolete-migration-files.json'));
   for(const filename of ['src/editor/video/compositor.ts','src/editor/video/composite-cache.ts',
     'src/editor/video/effects-worker-client.ts']){
-    assert.ok(manifest.obsolete.includes(filename));
+    assert.ok(manifest.retired.includes(filename));
+    assert.ok(!manifest.obsolete.includes(filename),'Completed migrations must never delete reintroduced authored work');
     assert.ok(!fs.existsSync(path.join(root,filename)));
   }
   for(const live of ['src/editor/video/native-frame-renderer.ts','src/editor/video/native-timeline-export.ts',

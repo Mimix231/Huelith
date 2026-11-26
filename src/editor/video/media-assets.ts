@@ -16,6 +16,53 @@ export function classifyMedia(name:string):MediaKind|null {
   return null;
 }
 export function registerBrowserFile(assetId:string,file:File):void { browserFiles.set(assetId,file); }
+
+/** Only music-to-video WAV handoffs use this persistent browser media store.
+ * Keep File/Blob objects in IndexedDB rather than base64 strings in .huelith.
+ */
+const SOUNDTRACK_DB = 'huelith-linked-soundtracks-v1';
+const SOUNDTRACK_TABLE = 'audio';
+function openSoundtrackDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB is unavailable')); return; }
+    const request = indexedDB.open(SOUNDTRACK_DB, 1);
+    request.onupgradeneeded = () => { if (!request.result.objectStoreNames.contains(SOUNDTRACK_TABLE)) request.result.createObjectStore(SOUNDTRACK_TABLE); };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('Soundtrack storage unavailable'));
+  });
+}
+export async function persistLinkedSoundtrack(assetId: string, file: File): Promise<boolean> {
+  registerBrowserFile(assetId, file);
+  try {
+    const db = await openSoundtrackDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction(SOUNDTRACK_TABLE, 'readwrite');
+        transaction.objectStore(SOUNDTRACK_TABLE).put(file, assetId);
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error ?? new Error('Soundtrack cache write failed'));
+        transaction.onabort = () => reject(transaction.error ?? new Error('Soundtrack cache write aborted'));
+      });
+      return true;
+    } finally { db.close(); }
+  } catch { return false; }
+}
+async function cachedLinkedSoundtrack(assetId: string): Promise<File | null> {
+  try {
+    const db = await openSoundtrackDb();
+    try {
+      return await new Promise<File | null>((resolve, reject) => {
+        const request = db.transaction(SOUNDTRACK_TABLE, 'readonly').objectStore(SOUNDTRACK_TABLE).get(assetId);
+        request.onsuccess = () => {
+          const value: unknown = request.result;
+          resolve(value instanceof File ? value : value instanceof Blob ? new File([value], `${assetId}.wav`, { type: 'audio/wav' }) : null);
+        };
+        request.onerror = () => reject(request.error ?? new Error('Soundtrack cache read failed'));
+      });
+    } finally { db.close(); }
+  } catch { return null; }
+}
+
 function mimeOf(name:string,kind:MediaKind):string {
   const ext=name.toLowerCase().split('.').pop();
   return ({mp4:'video/mp4',m4v:'video/mp4',mov:'video/quicktime',webm:'video/webm',
@@ -30,8 +77,8 @@ export async function mediaUrl(asset:VideoAsset):Promise<string> {
   const existing=paths.get(asset.id);if(existing&&sourcePaths.get(asset.id)===identity)return existing;
   if(existing)forgetMediaUrl(asset.id);
   let blob:Blob;
-  const browserFile=browserFiles.get(asset.id);
-  if(browserFile) blob=browserFile;
+  const browserFile=browserFiles.get(asset.id) ?? (asset.path.startsWith('browser:') ? await cachedLinkedSoundtrack(asset.id) : null);
+  if(browserFile) { blob=browserFile; browserFiles.set(asset.id, browserFile); }
   else {
     if (!isNativeMediaDesktop() || asset.path.startsWith('browser:')) throw Error(`Re-import ${asset.name} to use it in this session.`);
     const canonical=await invoke<string>('media_authorize_source',{path:asset.path});

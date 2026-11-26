@@ -103,7 +103,8 @@ pub(super) fn deliver(
                         if destination.exists(){return Err("Export destination is already in use".into());}
                         std::fs::rename(output,destination).map_err(|e|e.to_string())?;
                         Ok(ExportReport{output_path:destination.to_string_lossy().into_owned(),frames_written:count,width:config.width,height:config.height,
-                            fps:config.fps,elapsed_ms:started.elapsed().as_millis(),backend:if audio_only{"Media Foundation PCM"}else{"FFmpeg VP9"},audio_included:!config.audio.is_empty()})
+                            fps:config.fps,elapsed_ms:started.elapsed().as_millis(),backend:if audio_only{"Media Foundation PCM"}else{"FFmpeg VP9"},audio_included:!config.audio.is_empty(),
+                            output_bytes:std::fs::metadata(destination).ok().map(|metadata|metadata.len())})
                     })();
                     let _=ack.send(result);
                     break;
@@ -133,7 +134,7 @@ mod tests {
         for extension in ["webm","wav"]{
             let output=folder.join(format!("delivery.{extension}"));
             let config=StreamConfig{output_path:output.to_string_lossy().into_owned(),width:32,height:32,fps:10,frame_count:10,bitrate:None,
-                audio:vec![AudioSource{path:tone.to_string_lossy().into_owned(),start:0.,source_in:0.,duration:1.,volume:0.7,
+                codec:Default::default(),encoder_input:Default::default(),audio:vec![AudioSource{path:tone.to_string_lossy().into_owned(),start:0.,source_in:0.,duration:1.,volume:0.7,
                     fade_in:0.,fade_out:0.,pan:if extension=="wav"{-1.}else{0.},required:true,..Default::default()}]};
             let (tx,rx)=mpsc::channel();let (ready_tx,ready_rx)=mpsc::channel();
             let worker=std::thread::spawn(move||deliver(Path::new(&config.output_path),&config,rx,Arc::new(AtomicBool::new(false)),ready_tx));

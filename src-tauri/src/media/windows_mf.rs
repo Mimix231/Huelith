@@ -1,7 +1,8 @@
-//! Windows-only decoder and H.264/MP4 sink writer. No FFmpeg or external child process.
+//! Windows-only decoder and H.264/H.265 MP4 sink writer. No FFmpeg or external child process.
 //! Windows Media Foundation APIs are used on a single MTA thread for each invocation.
-//! Streaming H.264 video and explicitly resampled/mixed AAC audio share a clock.
+//! Streaming AVC/HEVC video and explicitly resampled/mixed AAC audio share a clock.
 use std::os::windows::ffi::OsStrExt;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -10,6 +11,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::Media::MediaFoundation::*;
 use super::{check_dimensions, ExportReport, PreviewFrame, VideoInfo};
+use super::stream::{VideoCodec,EncoderInputPreference};
 
 pub(super) fn available() -> bool { MfRuntime::new().is_ok() }
 
@@ -84,10 +86,33 @@ fn native_video_type(reader: &IMFSourceReader) -> Result<IMFMediaType, String> {
 
 fn video_info(native: &IMFMediaType) -> Result<VideoInfo, String> {
     let (width, height) = get_dimensions(native)?;
+    let display_size = visible_aperture(native,(width,height)).map(|(w,h)|[w,h]);
     let (num, den) = unsafe { native.GetUINT64(&MF_MT_FRAME_RATE) }.map(rate_pair).unwrap_or((0, 1));
-    Ok(VideoInfo { width, height, frame_rate_numerator: num,
+    let codec=unsafe {native.GetGUID(&MF_MT_SUBTYPE)}.ok().and_then(|subtype| {
+        if subtype==MFVideoFormat_H264 {Some("h264")}
+        else if subtype==MFVideoFormat_HEVC {Some("hevc")}
+        else {None}
+    });
+    Ok(VideoInfo { width, height, display_size, frame_rate_numerator: num,
         frame_rate_denominator: den.max(1), pixel_format: "Native Media Foundation video".into(),
-        duration_100ns: None })
+        codec, duration_100ns: None })
+}
+
+fn visible_aperture(media_type:&IMFMediaType,(w,h):(u32,u32))->Option<(u32,u32)>{
+    for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE,&MF_MT_GEOMETRIC_APERTURE]{
+        let mut bytes=[0u8;16];let mut len=0;
+        if unsafe{media_type.GetBlob(key,&mut bytes,Some(&mut len))}.is_err()||len!=16{continue;}
+        let offset=|i:usize| i64::from(i16::from_le_bytes([bytes[i+2],bytes[i+3]]))*65536+
+            i64::from(u16::from_le_bytes([bytes[i],bytes[i+1]]));
+        let x=offset(0);let y=offset(4);
+        let width=i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let height=i32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        if x>=0&&y>=0&&width>0&&height>0&&x+i64::from(width)*65536<=i64::from(w)*65536&&
+            y+i64::from(height)*65536<=i64::from(h)*65536{
+            return Some((width as u32,height as u32));
+        }
+    }
+    None
 }
 
 pub fn probe(path: &Path) -> Result<VideoInfo, String> {
@@ -130,6 +155,29 @@ fn copy_rgb_sample(sample: &IMFSample, width: u32, height: u32, default_stride:i
     let required = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
         .ok_or("RGB32 frame overflow")?;
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|e| e.to_string())?;
+    if let Ok(two_d)=buffer.cast::<IMF2DBuffer2>(){
+        // Lock2D implies read AND write: a DXGI buffer can copy the entire
+        // unchanged image back to the GPU on Unlock2D. Exports only read it.
+        // The read-only lock removes that upload and its synchronization.
+        let mut row_zero=std::ptr::null_mut();let mut pitch=0i32;
+        let mut start=std::ptr::null_mut();let mut len=0u32;
+        unsafe{two_d.Lock2DSize(MF2DBuffer_LockFlags_Read,&mut row_zero,&mut pitch,&mut start,&mut len)}.map_err(|e|e.to_string())?;
+        let result=(||{
+            if row_zero.is_null()||start.is_null()||pitch.unsigned_abs()<width*4||len>40_000_000{
+                return Err("Invalid read-only decoded image layout".to_string());
+            }
+            let row_bytes=width as usize*4;let lo=start as usize as i128;let hi=lo+len as i128;
+            let mut rgba=vec![0;required];
+            for y in 0..height as usize{
+                let address=row_zero as usize as i128+y as i128*pitch as i128;
+                if address<lo||address+row_bytes as i128>hi{return Err("Decoded scanline exceeds its buffer".into());}
+                let input=unsafe{std::slice::from_raw_parts(address as usize as *const u8,row_bytes)};
+                super::pixel_convert::bgrx_to_rgba(input,&mut rgba[y*row_bytes..(y+1)*row_bytes]).map_err(str::to_owned)?;
+            }
+            Ok(rgba)
+        })();
+        let _=unsafe{two_d.Unlock2D()};return result;
+    }
     if let Ok(two_d)=buffer.cast::<IMF2DBuffer>() {
         let mut row_zero=std::ptr::null_mut();let mut pitch=0i32;
         unsafe{two_d.Lock2D(&mut row_zero,&mut pitch)}.map_err(|e|e.to_string())?;
@@ -205,14 +253,23 @@ pub fn decode_preview(path: &Path) -> Result<PreviewFrame, String> {
     Err("No decodable video frames found".into())
 }
 
+fn reader_frame_duration(reader:&IMFSourceReader)->i64{
+    unsafe{reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)}.ok()
+        .and_then(|format|unsafe{format.GetUINT64(&MF_MT_FRAME_RATE)}.ok()).map(rate_pair)
+        .filter(|(n,d)|*n>0&&*d>0).map(|(n,d)|((10_000_000.0*d as f64/n as f64).round() as i64).max(1)).unwrap_or(333_333)
+}
 /// Persistent frame reader. It must be created, used and dropped on the same
 /// MTA thread owned by the native timeline renderer because COM interfaces are thread bound.
 /// Every request is for a source-local timestamp, not timeline time.
 pub(super) struct NativeFrameReader {
+    last_sample:Option<IMFSample>,
     reader:IMFSourceReader,
-    width:u32,height:u32,fps:u32,
+    width:u32,height:u32,stride:i32,frame_duration:i64,
     last_timestamp:Option<i64>,
+    last_duration:i64,
     last_rgba:std::sync::Arc<Vec<u8>>,
+    path:std::path::PathBuf,
+    _decode_device:Option<super::gpu_decode::D3dDecodeDevice>,
     // Struct fields drop in declaration order: release the COM decoder before
     // MFShutdown/CoUninitialize. The old order could crash after a full export.
     _runtime:MfRuntime,
@@ -220,26 +277,78 @@ pub(super) struct NativeFrameReader {
 impl NativeFrameReader {
     pub fn open(path:&Path)->Result<Self,String>{
         let runtime=MfRuntime::new()?;
+        let accelerated=if std::env::var("HUELITH_VIDEO_DECODE").is_ok_and(|v|v=="software"){None}else{
+            super::gpu_decode::rgb_reader(path).ok().and_then(|(reader,device)|
+                configure_rgb_reader(&reader).ok().map(|size|(reader,Some(device),size)))
+        };
+        let (reader,device,(width,height,_fps))=match accelerated{
+            Some(result)=>result,
+            None=>{let reader=open_reader(path)?;let size=configure_rgb_reader(&reader)?;(reader,None,size)}
+        };
+        Ok(Self::configured(path,runtime,reader,device,width,height))
+    }
+    pub(super) fn on_device(path:&Path,device:&super::gpu_decode::D3dDecodeDevice)->Result<Self,String>{
+        let runtime=MfRuntime::new()?;
+        let reader=super::gpu_decode::rgb_reader_on(path,device)?;
+        let (width,height,_)=configure_rgb_reader(&reader)?;
+        Ok(Self::configured(path,runtime,reader,Some(device.clone()),width,height))
+    }
+    pub(super) fn software(path:&Path)->Result<Self,String>{
+        let runtime=MfRuntime::new()?;
         let reader=open_reader(path)?;
-        let (width,height,fps)=configure_rgb_reader(&reader)?;
-        Ok(Self{_runtime:runtime,reader,width,height,fps,last_timestamp:None,last_rgba:std::sync::Arc::new(vec![])})
+        let (width,height,_)=configure_rgb_reader(&reader)?;
+        Ok(Self::configured(path,runtime,reader,None,width,height))
+    }
+    fn configured(path:&Path,runtime:MfRuntime,reader:IMFSourceReader,
+        device:Option<super::gpu_decode::D3dDecodeDevice>,width:u32,height:u32)->Self {
+        let stride=decoded_stride(&reader,width);
+        let frame_duration=reader_frame_duration(&reader);
+        Self{_runtime:runtime,reader,width,height,stride,frame_duration,last_duration:frame_duration,path:path.to_path_buf(),_decode_device:device,
+            last_sample:None,last_timestamp:None,last_rgba:std::sync::Arc::new(Vec::new())}
     }
     pub fn decode_at(&mut self,time:f64)->Result<Vec<u8>,String>{
-        self.advance(time)?;Ok(self.packet())
+        self.frame_at(time)?;Ok(self.packet())
     }
     pub fn frame_at(&mut self,time:f64)->Result<(std::sync::Arc<Vec<u8>>,u32,u32),String>{
-        self.advance(time)?;Ok((std::sync::Arc::clone(&self.last_rgba),self.width,self.height))
+        self.advance(time)?;
+        Ok((std::sync::Arc::clone(&self.last_rgba),self.width,self.height))
+    }
+    fn ensure_pixels(&mut self)->Result<(),String>{
+        if self.last_rgba.is_empty(){
+            let sample=self.last_sample.as_ref().ok_or("Decoded sample is missing")?;
+            self.last_rgba=std::sync::Arc::new(copy_rgb_sample(sample,self.width,self.height,self.stride)?);
+        }
+        Ok(())
+    }
+    pub(super) fn sample_at(&mut self,time:f64)->Result<(&IMFSample,u32,u32),String>{
+        self.advance_inner(time)?;
+        Ok((self.last_sample.as_ref().ok_or("Decoded sample is missing")?,self.width,self.height))
     }
     fn advance(&mut self,time:f64)->Result<(),String>{
+        let result=self.advance_inner(time).and_then(|()|self.ensure_pixels());
+        if result.is_err()&&self._decode_device.is_some(){
+            // Some codecs negotiate RGB32 but cannot map a driver surface.
+            // Retry the same timestamp once through the verified software
+            // decoder, rather than omitting the frame or failing an edit.
+            let reader=open_reader(&self.path)?;
+            let (width,height,_fps)=configure_rgb_reader(&reader)?;
+            self.last_sample=None;self.reader=reader;self._decode_device=None;
+            self.width=width;self.height=height;self.stride=decoded_stride(&self.reader,width);
+            self.frame_duration=reader_frame_duration(&self.reader);self.last_timestamp=None;
+            return self.advance_inner(time).and_then(|()|self.ensure_pixels());
+        }
+        result
+    }
+    fn advance_inner(&mut self,time:f64)->Result<(),String>{
         if !time.is_finite()||!(0.0..=21600.0).contains(&time){return Err("Invalid source timestamp".into());}
         let target=(time*10_000_000.0).floor() as i64;
-        let frame_duration=(10_000_000i64 / i64::from(self.fps.max(1))).max(1);
+        let frame_duration=self.frame_duration;
         if let Some(last)=self.last_timestamp {
-            if (last-target).abs()<=frame_duration/3 && !self.last_rgba.is_empty(){
+            if last<=target+1&&target+1<last.saturating_add(self.last_duration)&&self.last_sample.is_some(){
                 return Ok(());
             }
         }
-        let needs_seek=self.last_timestamp.is_none_or(|last|target+frame_duration/3<last||target-last>10_000_000);
+        let needs_seek=self.last_timestamp.is_none_or(|last|target+1<last||target-last>10_000_000);
         if needs_seek {
             // Ask for the preceding frame boundary so Media Foundation can
             // seek to a keyframe, then advance to the precise requested sample.
@@ -254,12 +363,22 @@ impl NativeFrameReader {
             unsafe{self.reader.ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,0,None,
                 Some(&mut flags),Some(&mut timestamp),Some(&mut sample))}
                 .map_err(|error|media_error("Native frame decoder failed",error))?;
+            if flags&(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)!=0{
+                let format=unsafe{self.reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)}.map_err(|e|e.to_string())?;
+                let (width,height)=get_dimensions(&format)?;
+                if width==0||height==0||width>3840||height>2160{return Err("Changed source dimensions exceed render limits".into());}
+                self.width=width;self.height=height;self.stride=decoded_stride(&self.reader,width);
+                self.frame_duration=reader_frame_duration(&self.reader);
+            }
             if flags&(MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)!=0{return Err("Video ended before the requested frame".into());}
             if let Some(frame)=sample {
                 // The source sample covers a duration. Pick it only if its
                 // presentation interval contains the requested timestamp.
-                if timestamp+frame_duration/2<target {continue;}
-                self.last_rgba=std::sync::Arc::new(copy_rgb_sample(&frame,self.width,self.height,decoded_stride(&self.reader,self.width))?);
+                let duration=unsafe{frame.GetSampleDuration()}.ok().filter(|duration|*duration>0).unwrap_or(self.frame_duration);
+                if timestamp.saturating_add(duration)<=target+1 {continue;}
+                self.last_sample=Some(frame);
+                if !self.last_rgba.is_empty(){self.last_rgba=std::sync::Arc::new(Vec::new());}
+                self.last_duration=duration;
                 self.last_timestamp=Some(timestamp);
                 return Ok(());
             }
@@ -276,7 +395,7 @@ impl NativeFrameReader {
     }
 }
 
-/// H.264/MP4 sink writer with a proven RGB32 input path and an optional
+/// H.264/HEVC MP4 sink writer with a proven RGB32 H.264 path and an optional
 /// native NV12 path for Windows hardware encoding trials.
 #[derive(Clone,Copy)]
 enum EncoderInput{Rgb32,Nv12}
@@ -291,9 +410,13 @@ struct Encoder {
 }
 impl Encoder {
     fn new(path: &Path, width: u32, height: u32, fps: u32) -> Result<Self, String> {
-        Self::new_av(path,width,height,fps,false,None)
+        Self::new_av(path,width,height,fps,false,None,VideoCodec::H264,EncoderInputPreference::Compatible)
     }
-    fn new_av(path:&Path,width:u32,height:u32,fps:u32,audio:bool,bitrate:Option<u32>)->Result<Self,String>{
+    fn new_av(path:&Path,width:u32,height:u32,fps:u32,audio:bool,bitrate:Option<u32>,codec:VideoCodec,encoder_input:EncoderInputPreference)->Result<Self,String>{
+        Self::new_av_on(path,width,height,fps,audio,bitrate,codec,encoder_input,None)
+    }
+    fn new_av_on(path:&Path,width:u32,height:u32,fps:u32,audio:bool,bitrate:Option<u32>,codec:VideoCodec,
+        encoder_input:EncoderInputPreference,manager:Option<&IMFDXGIDeviceManager>)->Result<Self,String>{
         check_dimensions(width,height,fps,1)?;
         let wide_output = media_url(path);
         unsafe {
@@ -310,27 +433,50 @@ impl Encoder {
                 .map_err(|e|e.to_string())?;
             encoder_attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING,1)
                 .map_err(|e|e.to_string())?;
+            if let Some(manager)=manager {
+                encoder_attributes.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER,manager).map_err(|e|e.to_string())?;
+            }
             let writer=MFCreateSinkWriterFromURL(PCWSTR(wide_output.as_ptr()),
                 None::<&IMFByteStream>,Some(&encoder_attributes))
                 .map_err(|e| media_error("Windows unthrottled MP4 sink initialization failed", e))?;
             let out = MFCreateMediaType().map_err(|e| e.to_string())?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
+            out.SetGUID(&MF_MT_SUBTYPE,match codec {
+                VideoCodec::H264=>&MFVideoFormat_H264,
+                VideoCodec::Hevc=>&MFVideoFormat_HEVC,
+            }).map_err(|e|e.to_string())?;
+            if codec==VideoCodec::Hevc {
+                // HEVC Main profile, 8-bit 4:2:0. Windows eAVEncH265VProfile
+                // enumeration: unknown=0, Main_420_8=1.
+                out.SetUINT32(&MF_MT_VIDEO_PROFILE,1)
+                    .map_err(|e|format!("HEVC Main profile configuration failed: {e}"))?;
+            }
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate.unwrap_or((width as u64 * height as u64 * fps as u64 / 15).clamp(2_000_000, 30_000_000) as u32))
                 .map_err(|e| e.to_string())?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
             out.SetUINT64(&MF_MT_FRAME_SIZE, packed_pair(width,height)).map_err(|e| e.to_string())?;
             out.SetUINT64(&MF_MT_FRAME_RATE, packed_pair(fps,1)).map_err(|e| e.to_string())?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, packed_pair(1,1)).map_err(|e| e.to_string())?;
-            let stream = writer.AddStream(&out).map_err(|e| media_error("H.264 stream unavailable",e))?;
+            if manager.is_some(){set_rec709(&out)?;}
+            let stream = writer.AddStream(&out).map_err(|e|media_error(
+                match codec {VideoCodec::H264=>"H.264 encoder unavailable",VideoCodec::Hevc=>
+                    "H.265 / HEVC encoder unavailable on this Windows installation or GPU"},e))?;
             // NV12 is the preferred input for the hardware H.264 MFT. RGB32
             // traditionally incurs a hidden RGB->YUV conversion inside MF.
             // RGB32 remains the default until Windows visual parity and
             // throughput comparisons certify NV12 across common GPU drivers.
             // Use HUELITH_ENCODER_INPUT=auto to try NV12 with fallback,
             // or =nv12 to fail closed if native NV12 is unsupported.
-            let preference=std::env::var("HUELITH_ENCODER_INPUT")
-                .unwrap_or_else(|_|"rgb32".to_string()).to_ascii_lowercase();
+            let preference=if manager.is_some(){"nv12".into()}else{std::env::var("HUELITH_ENCODER_INPUT")
+                .unwrap_or_else(|_|match (codec,encoder_input) {
+                    (VideoCodec::Hevc,_)=>"nv12",
+                    (_,EncoderInputPreference::Auto)=>"auto",
+                    (_,EncoderInputPreference::Nv12)=>"nv12",
+                    (_,EncoderInputPreference::Compatible)=>"rgb32",
+                }.to_string()).to_ascii_lowercase()};
+            if codec==VideoCodec::Hevc&&preference=="rgb32" {
+                return Err("HEVC requires a YUV input; remove HUELITH_ENCODER_INPUT=rgb32 or choose NV12".into());
+            }
             let set_input=|kind:EncoderInput|->Result<(),String>{
                 let input=MFCreateMediaType().map_err(|e|e.to_string())?;
                 input.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video).map_err(|e|e.to_string())?;
@@ -341,12 +487,14 @@ impl Encoder {
                 input.SetUINT32(&MF_MT_INTERLACE_MODE,2).map_err(|e|e.to_string())?;
                 input.SetUINT64(&MF_MT_FRAME_SIZE,packed_pair(width,height)).map_err(|e|e.to_string())?;
                 input.SetUINT64(&MF_MT_FRAME_RATE,packed_pair(fps,1)).map_err(|e|e.to_string())?;
+                if manager.is_some(){set_rec709(&input)?;}
                 input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO,packed_pair(1,1)).map_err(|e|e.to_string())?;
                 writer.SetInputMediaType(stream,&input,None::<&IMFAttributes>)
                     .map_err(|e|media_error("Input format negotiation failed",e))
             };
             let input_kind=if preference=="rgb32"{set_input(EncoderInput::Rgb32)?;EncoderInput::Rgb32}
                 else{match set_input(EncoderInput::Nv12){Ok(())=>EncoderInput::Nv12,
+                    Err(error) if codec==VideoCodec::Hevc=>return Err(format!("HEVC NV12 input unavailable: {error}")),
                     Err(error) if preference=="nv12"=>return Err(error),
                     Err(_)=>{set_input(EncoderInput::Rgb32)?;EncoderInput::Rgb32}}};
             let audio_stream=if audio {
@@ -363,7 +511,9 @@ impl Encoder {
                 writer.SetInputMediaType(audio_index,&pcm,None::<&IMFAttributes>).map_err(|e|media_error("PCM-to-AAC conversion unavailable",e))?;
                 Some(audio_index)
             }else{None};
-            writer.BeginWriting().map_err(|e| media_error("H.264 encoder could not start", e))?;
+            writer.BeginWriting().map_err(|e|media_error(
+                match codec {VideoCodec::H264=>"H.264 encoder could not start",
+                    VideoCodec::Hevc=>"HEVC encoder could not start (check Windows codec support)"},e))?;
             Ok(Self {input_kind, writer, stream, width,height,fps,audio_stream })
         }
     }
@@ -429,6 +579,16 @@ impl Encoder {
     }
 }
 
+fn set_rec709(format:&IMFMediaType)->Result<(),String>{
+    unsafe {
+        format.SetUINT32(&MF_MT_VIDEO_PRIMARIES,MFVideoPrimaries_BT709.0 as u32).map_err(|e|e.to_string())?;
+        format.SetUINT32(&MF_MT_TRANSFER_FUNCTION,MFVideoTransFunc_709.0 as u32).map_err(|e|e.to_string())?;
+        format.SetUINT32(&MF_MT_YUV_MATRIX,MFVideoTransferMatrix_BT709.0 as u32).map_err(|e|e.to_string())?;
+        format.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE,MFNominalRange_16_235.0 as u32).map_err(|e|e.to_string())?;
+    }
+    Ok(())
+}
+
 fn transactional_export(
     destination: &Path, width: u32,height:u32,fps:u32,
     mut render_frame: impl FnMut(u32, &mut [u8]) -> Result<bool,String>,
@@ -452,9 +612,15 @@ fn transactional_export(
         encoder.finish()?;
         drop(encoder);
         if destination.exists() { return Err("Output file already exists; refusing to overwrite".into()); }
+        // Measure the finalized temporary, then atomically publish it. A
+        // missing or empty MP4 must never be labelled a successful render.
+        let output_bytes=std::fs::metadata(&temporary)
+            .map_err(|e|format!("Cannot inspect finalized MP4: {e}"))?.len();
+        if output_bytes==0{return Err("Encoder wrote an empty MP4".into());}
         publish_mp4(&temporary,destination)?;
         Ok(ExportReport { output_path: destination.display().to_string(), frames_written:count,
-            width,height,fps,elapsed_ms: since.elapsed().as_millis(),backend:"Windows Media Foundation", audio_included:false })
+            width,height,fps,elapsed_ms: since.elapsed().as_millis(),backend:"Windows Media Foundation", audio_included:false,
+            output_bytes:Some(output_bytes) })
     })();
     if process.is_err() { let _ = std::fs::remove_file(&temporary); }
     process
@@ -728,29 +894,72 @@ impl VoiceState {
     }
 }
 
+struct MixedAudioBus {
+    processor:super::audio_dynamics::TrackDynamics,
+    parent:Option<usize>,
+    track_id:Option<String>,
+    input_end:u64,
+    processed_until:u64,
+}
+
 struct AudioMixer {
     clips:Vec<super::stream::AudioSource>, readers:Vec<Option<AudioReader>>, absent:Vec<bool>,
     cursor:usize, active:Vec<usize>,voice_states:Vec<VoiceState>,
+    buses:Vec<MixedAudioBus>, routes:Vec<Vec<usize>>,
+    stretch:Vec<Option<super::time_stretch::TimeStretch>>,
+    accents:HashMap<usize,(AudioReader,super::time_stretch::GameplayAccents)>,
+}
+fn add_stereo(to:&mut [[f32;2]],from:&[[f32;2]]){
+    for (target,source) in to.iter_mut().zip(from){
+        target[0]+=source[0];target[1]+=source[1];
+    }
 }
 impl AudioMixer {
     fn new(clips:&[super::stream::AudioSource])->Self{
         let mut ordered=clips.to_vec();
         ordered.sort_by(|a,b|a.start.total_cmp(&b.start));
+        let mut buses=Vec::new();
+        let mut indices=std::collections::HashMap::<&str,usize>::new();
+        let mut routes=Vec::with_capacity(clips.len());
+        // Register parents first, so the render pass can finish inner buses
+        // before processing their already-summed parent.
+        for clip in &ordered {
+            let mut parent=None;
+            let mut route=Vec::with_capacity(clip.buses.len());
+            for bus in clip.buses.iter().rev(){
+                let index=*indices.entry(&bus.id).or_insert_with(||{
+                    let index=buses.len();
+                    buses.push(MixedAudioBus{processor:super::audio_dynamics::TrackDynamics::new(&bus.dynamics),
+                        parent,track_id:clip.track_id.clone(),input_end:0,processed_until:0});
+                    index
+                });
+                route.push(index);parent=Some(index);
+            }
+            route.reverse();routes.push(route);
+        }
         Self{clips:ordered,readers:(0..clips.len()).map(|_|None).collect(),absent:vec![false;clips.len()],cursor:0,active:vec![],
-            voice_states:vec![VoiceState::default();clips.len()]}
+            voice_states:vec![VoiceState::default();clips.len()],buses,routes,stretch:(0..clips.len()).map(|_|None).collect(),
+            accents:HashMap::new()}
     }
     fn block(&mut self,first:u64,last:u64)->Result<Vec<u8>,String>{
         self.render_block(first,last,false).map(|(pcm,_)|pcm)
     }
     fn render_block(&mut self,first:u64,last:u64,meter:bool)->Result<(Vec<u8>,std::collections::HashMap<String,f32>),String>{
         let mut mixed=vec![[0f32;2];(last-first) as usize];
+        let frames=mixed.len();
         let mut tracks=std::collections::HashMap::<&str,Vec<[f32;2]>>::new();
+        let mut bus_samples=std::collections::HashMap::<usize,Vec<[f32;2]>>::new();
+        for (index,bus) in self.buses.iter().enumerate(){
+            if bus.input_end>0 && first<bus.input_end+12000 {
+                bus_samples.insert(index,vec![[0.;2];frames]);
+            }
+        }
         let start=first as f64/48000.;
         let end=last as f64/48000.;
         self.active.retain(|&index|{
             let clip=&self.clips[index];
             let keep=clip.start+clip.duration>start && !self.absent[index];
-            if !keep { self.readers[index]=None; }
+            if !keep { self.readers[index]=None; self.stretch[index]=None; self.accents.remove(&index); }
             keep
         });
         while self.cursor<self.clips.len() && self.clips[self.cursor].start<end {
@@ -760,21 +969,48 @@ impl AudioMixer {
         }
         for &index in &self.active {
             let clip=&self.clips[index];
+            let clip_sample=(clip.start*48000.).ceil() as u64;
+            let source_range=((clip.source_in*48000.).ceil() as u64,(clip.position_at(clip.duration)*48000.).ceil() as u64);
+            let stretch=clip.maintain_pitch&&!clip.source_map.is_empty();
+            let gameplay=stretch&&clip.gameplay_accents;
             if self.readers[index].is_none(){
                 let local=(start-clip.start).max(0.);
-                self.readers[index]=AudioReader::at_position(clip,clip.position_at(local))?;
+                let position=if gameplay {clip.position_at((local-0.05).max(0.))}
+                    else if stretch {clip.source_in.max(clip.position_at((local-0.015).max(0.))-0.036)} else {clip.position_at(local)};
+                self.readers[index]=AudioReader::at_position(clip,position)?;
                 if self.readers[index].is_none(){self.absent[index]=true;continue;}
+                if gameplay{
+                    let scanner=AudioReader::at_position(clip,position)?.ok_or("Gameplay audio analysis could not open the source")?;
+                    self.accents.insert(index,(scanner,Default::default()));
+                }
                 self.voice_states[index].phase=(local*42.).fract() as f32*std::f32::consts::TAU;
             }
             let reader=self.readers[index].as_mut().unwrap();
-            let track=clip.track_id.as_deref().filter(|_|meter);
-            let mut track_mix=track.map(|id|tracks.entry(id).or_insert_with(||vec![[0.;2];mixed.len()]));
-            let offset_start=((clip.start*48000.).ceil() as u64).saturating_sub(first) as usize;
+            let mut pitch=(stretch&&!gameplay).then(||self.stretch[index].get_or_insert_with(Default::default));
+            let mut accent=self.accents.get_mut(&index);
+            let position=|frame|(clip.position_at((clip_sample+frame) as f64/48000.-clip.start)*48000.).round() as u64;
+            let offset_start=clip_sample.saturating_sub(first) as usize;
             let offset_end=(((clip.start+clip.duration)*48000.).ceil() as u64).saturating_sub(first).min(last-first) as usize;
-            for (offset,stereo) in mixed.iter_mut().enumerate().take(offset_end).skip(offset_start){
+            let route=&self.routes[index];
+            let track=clip.track_id.as_deref().filter(|_|meter&&route.is_empty());
+            let mut track_mix=track.map(|id|tracks.entry(id).or_insert_with(||vec![[0.;2];frames]));
+            for &bus in route {
+                self.buses[bus].input_end=self.buses[bus].input_end.max(first+offset_end as u64);
+            }
+            let destination=match route.first(){
+                Some(&bus)=>bus_samples.entry(bus).or_insert_with(||vec![[0.;2];frames]),
+                None=>&mut mixed,
+            };
+            for (offset,stereo) in destination.iter_mut().enumerate().take(offset_end).skip(offset_start){
                 let t=(first+offset as u64) as f64/48000.;let local=t-clip.start;
                 let gain=clip.gain_at(local) as f32;
-                let mut sample=self.voice_states[index].sample(clip,reader.at(clip.position_at(local))?,local);
+                let input=if let Some((scanner,dsp))=accent.as_deref_mut(){
+                    dsp.sample(first+offset as u64-clip_sample,source_range,position,
+                        |at|scanner.at(at as f64/48000.),|at|reader.at(at as f64/48000.))?
+                }else if let Some(pitch)=pitch.as_mut(){
+                    pitch.sample(first+offset as u64-clip_sample,source_range,position,|at|reader.at(at as f64/48000.))?
+                }else{reader.at(clip.position_at(local))?};
+                let mut sample=self.voice_states[index].sample(clip,input,local);
                 let pan=clip.pan_at(local) as f32;
                 if pan!=0. {
                     let angle=(if pan<0.{pan+1.}else{pan})*std::f32::consts::FRAC_PI_2;
@@ -786,6 +1022,20 @@ impl AudioMixer {
                     let value=sample[channel]*gain;
                     stereo[channel]+=value;
                     if let Some(ref mut track)=track_mix {track[offset][channel]+=value;}
+                }
+            }
+        }
+        for (index,bus) in self.buses.iter_mut().enumerate().rev(){
+            let Some(mut samples)=bus_samples.remove(&index) else {continue;};
+            if first>bus.processed_until {bus.processor.advance_silence(first-bus.processed_until);}
+            bus.processor.process(&mut samples);
+            bus.processed_until=last;
+            if let Some(parent)=bus.parent{
+                add_stereo(bus_samples.entry(parent).or_insert_with(||vec![[0.;2];frames]),&samples);
+            }else{
+                add_stereo(&mut mixed,&samples);
+                if let Some(track)=bus.track_id.as_deref().filter(|_|meter){
+                    add_stereo(tracks.entry(track).or_insert_with(||vec![[0.;2];frames]),&samples);
                 }
             }
         }
@@ -809,7 +1059,7 @@ impl PreviewMixer {
     pub(super) fn read(&mut self,first:u64,count:u32)->Result<Vec<u8>,String>{
         if self.next.take()!=Some(first) {
             self.mixer=AudioMixer::new(&self.mixer.clips);
-            let warm=first.saturating_sub(4800);
+            let warm=first.saturating_sub(if self.mixer.buses.is_empty(){4800}else{14400});
             if warm<first {self.mixer.block(warm,first)?;}
         }
         let last=first+u64::from(count);
@@ -947,6 +1197,108 @@ impl Drop for AudioLookahead {
     }
 }
 
+fn available_audio(sources:&[super::stream::AudioSource])->Result<Vec<super::stream::AudioSource>,String>{
+    let mut audio=Vec::new();
+    for source in sources {
+        let reader=open_reader(Path::new(&source.path))?;
+        match unsafe{reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,0)} {
+            Ok(_)=>audio.push(source.clone()),
+            Err(e) if !source.required&&(e.code()==MF_E_INVALIDSTREAMNUMBER||e.code()==MF_E_NO_MORE_TYPES)=>{},
+            Err(e)=>return Err(media_error("Audio source is unavailable",e)),
+        }
+    }
+    Ok(audio)
+}
+
+/// Render into allocator-owned NV12 samples. The sink keeps a reference to
+/// each sample until the hardware can safely reuse its texture. The bounded
+/// allocator provides backpressure even with real-time throttling disabled.
+pub(super) fn surface_export<T>(destination:&Path,config:&super::stream::StreamConfig,
+    device:&super::gpu_decode::D3dDecodeDevice,
+    cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut render:impl FnMut(u32,&IMFSample)->Result<T,String>,
+    mut accepted:impl FnMut(u32,T,super::stream::NativeFrameStages),
+)->Result<ExportReport,String>{
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET,D3D11_USAGE_DEFAULT};
+    let started=Instant::now();
+    let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temporary=destination.with_file_name(format!(".huelith-surface-{nonce}.mp4"));
+    let result=(||{
+        let audio=available_audio(&config.audio)?;
+        let audio_included=!audio.is_empty();
+        let allocator=unsafe{
+            let mut raw=std::ptr::null_mut();
+            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID,&mut raw).map_err(|e|e.to_string())?;
+            if raw.is_null(){return Err("D3D11 sample allocator is unavailable".into());}
+            let allocator=IMFVideoSampleAllocatorEx::from_raw(raw);
+            allocator.SetDirectXManager(&device.manager).map_err(|e|e.to_string())?;
+            let mut attributes=None;
+            MFCreateAttributes(&mut attributes,2).map_err(|e|e.to_string())?;
+            let attributes=attributes.ok_or("D3D11 allocator attributes unavailable")?;
+            attributes.SetUINT32(&MF_SA_D3D11_USAGE,D3D11_USAGE_DEFAULT.0 as u32).map_err(|e|e.to_string())?;
+            attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS,D3D11_BIND_RENDER_TARGET.0 as u32).map_err(|e|e.to_string())?;
+            let format=MFCreateMediaType().map_err(|e|e.to_string())?;
+            format.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video).map_err(|e|e.to_string())?;
+            format.SetGUID(&MF_MT_SUBTYPE,&MFVideoFormat_NV12).map_err(|e|e.to_string())?;
+            format.SetUINT64(&MF_MT_FRAME_SIZE,packed_pair(config.width,config.height)).map_err(|e|e.to_string())?;
+            format.SetUINT64(&MF_MT_FRAME_RATE,packed_pair(config.fps,1)).map_err(|e|e.to_string())?;
+            format.SetUINT32(&MF_MT_INTERLACE_MODE,2).map_err(|e|e.to_string())?;
+            set_rec709(&format)?;
+            allocator.InitializeSampleAllocatorEx(4,16,&attributes,&format).map_err(|e|format!("D3D11 NV12 pool: {e}"))?;
+            allocator
+        };
+        let encoder=Encoder::new_av_on(&temporary,config.width,config.height,config.fps,audio_included,
+            config.bitrate,config.codec,EncoderInputPreference::Nv12,Some(&device.manager))?;
+        let pcm=audio_included.then(||AudioLookahead::start(audio,config.frame_count,config.fps,cancelled.clone()));
+        for index in 0..config.frame_count{
+            let frame_started=Instant::now();
+            let sample=loop {
+                if cancelled.load(Relaxed){return Err("Native export cancelled".into());}
+                match unsafe{allocator.AllocateSample()} {
+                    Ok(sample)=>break sample,
+                    Err(e) if e.code()==MF_E_SAMPLEALLOCATOR_EMPTY&&frame_started.elapsed()<Duration::from_secs(8)=>
+                        std::thread::sleep(Duration::from_micros(200)),
+                    Err(e)=>return Err(format!("D3D11 encoder did not release a sample: {e}")),
+                }
+            };
+            let buffer_ms=frame_started.elapsed().as_secs_f64()*1000.;
+            let timings=render(index,&sample)?;
+            let submitted=Instant::now();
+            let ticks=i64::from(index)*10_000_000/i64::from(config.fps);
+            let next=(i64::from(index)+1)*10_000_000/i64::from(config.fps);
+            unsafe {
+                let buffer=sample.GetBufferByIndex(0).map_err(|e|e.to_string())?;
+                buffer.SetCurrentLength(config.width*config.height*3/2).map_err(|e|e.to_string())?;
+                sample.SetSampleTime(ticks).map_err(|e|e.to_string())?;
+                sample.SetSampleDuration(next-ticks).map_err(|e|e.to_string())?;
+                encoder.writer.WriteSample(encoder.stream,&sample).map_err(|e|media_error("DXGI video encoding failed",e))?;
+            }
+            let submit_ms=submitted.elapsed().as_secs_f64()*1000.;
+            let audio_started=Instant::now();
+            if let Some(pcm)=&pcm {
+                encoder.write_pcm(&pcm.take(index)?,u64::from(index)*48000/u64::from(config.fps))?;
+            }
+            accepted(index,timings,super::stream::NativeFrameStages{buffer_ms,submit_ms,
+                audio_ms:audio_started.elapsed().as_secs_f64()*1000.,native_total_ms:frame_started.elapsed().as_secs_f64()*1000.,
+                input_format:Some("NV12/DXGI"),..Default::default()});
+        }
+        if cancelled.load(Relaxed){return Err("Native export cancelled".into());}
+        encoder.finish()?;
+        drop(encoder);
+        if cancelled.load(Relaxed){return Err("Native export cancelled".into());}
+        let output_bytes=std::fs::metadata(&temporary).map_err(|e|e.to_string())?.len();
+        if output_bytes==0{return Err("Encoder wrote an empty MP4".into());}
+        publish_mp4(&temporary,destination)?;
+        Ok(ExportReport{output_path:destination.to_string_lossy().into_owned(),frames_written:config.frame_count,
+            width:config.width,height:config.height,fps:config.fps,elapsed_ms:started.elapsed().as_millis(),
+            backend:"D3D11 surface export + Media Foundation",audio_included,output_bytes:Some(output_bytes)})
+    })();
+    if result.is_err(){let _=std::fs::remove_file(temporary);}
+    result
+}
+
 pub(super) fn stream_export(
     destination:&Path,config:&super::stream::StreamConfig,
     receiver:std::sync::mpsc::Receiver<super::stream::ExportPacket>,
@@ -958,16 +1310,8 @@ pub(super) fn stream_export(
     let temporary=destination.with_file_name(format!(".huelith-stream-{nonce}.mp4"));
     let initialized=(||{
         let runtime=MfRuntime::new()?;
-        let mut audio=Vec::new();
-        for source in &config.audio {
-            let reader=open_reader(Path::new(&source.path))?;
-            match unsafe{reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,0)} {
-                Ok(_)=>audio.push(source.clone()),
-                Err(e) if !source.required&&(e.code()==MF_E_INVALIDSTREAMNUMBER||e.code()==MF_E_NO_MORE_TYPES)=>{},
-                Err(e)=>return Err(media_error("Audio source is unavailable",e)),
-            }
-        }
-        let encoder=Encoder::new_av(&temporary,config.width,config.height,config.fps,!audio.is_empty(),config.bitrate)?;
+        let audio=available_audio(&config.audio)?;
+        let encoder=Encoder::new_av(&temporary,config.width,config.height,config.fps,!audio.is_empty(),config.bitrate,config.codec,config.encoder_input)?;
         Ok::<_,String>((runtime,encoder,audio))
     })();
     let (runtime,encoder,audio)=match initialized{Ok(pair)=>pair,Err(e)=>{let _=ready.send(Err(e));let _=std::fs::remove_file(&temporary);return;}};
@@ -1041,9 +1385,13 @@ pub(super) fn stream_export(
                 let result=result.and_then(|_|{
                     if cancelled.load(Ordering::Relaxed){return Err("Export cancelled".into());}
                     if destination.exists(){return Err("Output file already exists; refusing to overwrite".into());}
+                    let output_bytes=std::fs::metadata(&temporary)
+                        .map_err(|e|format!("Cannot inspect finalized MP4: {e}"))?.len();
+                    if output_bytes==0{return Err("Encoder wrote an empty MP4".into());}
                     publish_mp4(&temporary,destination)?;
                     Ok(ExportReport{output_path:destination.display().to_string(),frames_written:count,width:config.width,height:config.height,fps:config.fps,
-                        elapsed_ms:since.elapsed().as_millis(),backend:"Windows Media Foundation",audio_included})
+                        elapsed_ms:since.elapsed().as_millis(),backend:"Windows Media Foundation",audio_included,
+                        output_bytes:Some(output_bytes)})
                 });
                 if result.is_err(){let _=std::fs::remove_file(&temporary);}let _=ack.send(result);return;
             }
@@ -1056,6 +1404,25 @@ pub(super) fn stream_export(
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+    #[test]
+    #[ignore = "Checks production metadata and decoding on an existing MP4"]
+    fn verify_visible_size_of_saved_mp4(){
+        let path=std::env::var("HUELITH_VERIFY_MP4").expect("Pass the saved MP4 path");
+        let path=Path::new(&path);
+        let _runtime=MfRuntime::new().unwrap();
+        let reader=open_reader(path).unwrap();
+        let media=native_video_type(&reader).unwrap();
+        let coded=get_dimensions(&media).unwrap();
+        let aperture=visible_aperture(&media,coded);
+        let header=unsafe{media.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)}.ok();
+        let info=probe(path).unwrap();
+        eprintln!("Windows coded {coded:?}; display aperture {aperture:?}; sequence header {header:?}; probe {info:?}");
+        let expected=std::env::var("HUELITH_VERIFY_SIZE").unwrap_or_else(|_|"1920x1080".into());
+        let [w,h]=info.display_size.unwrap_or([info.width,info.height]);
+        assert_eq!(format!("{w}x{h}"),expected);
+        let preview=decode_preview(path).unwrap();
+        assert_eq!(preview.rgba.len(),(preview.width*preview.height*4) as usize);
+    }
     /// Actual Windows Media Foundation baseline. This benchmark deliberately
     /// writes a real H.264/MP4 file and times both WriteSample and Finalize.
     /// Ignored by normal tests because hardware and encoder availability vary.
@@ -1082,6 +1449,62 @@ mod runtime_tests {
         eprintln!("Huelith native-only 1080p H.264 at 120fps test: {:.1} export FPS / {:.2} ms-frame / {:.2} MB output; NOT the full timeline renderer",
             240.0 / elapsed, 1000.0*elapsed/240.0, bytes as f64/1_000_000.0);
         assert!(bytes > 1024, "Video output is unexpectedly small");
+    }
+
+    /// Opt-in Windows throughput comparisons for the actual Media Foundation
+    /// encoder + pixel conversion path. Results are not GPU-only measurements.
+    fn compare_encoder_input(codec:VideoCodec,preference:EncoderInputPreference)->Result<(f64,u64),String>{
+        let _runtime=MfRuntime::new()?;
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let output=std::env::temp_dir().join(format!("huelith-r19-encode-{codec:?}-{preference:?}-{nonce}.mp4"));
+        let result=(||{
+            let encoder=Encoder::new_av(&output,1920,1080,60,false,Some(8_000_000),codec,preference)?;
+            let mut frame=vec![0u8;1920*1080*4];
+            for pixel in frame.chunks_exact_mut(4){pixel.copy_from_slice(&[38,102,173,255]);}
+            let begin=Instant::now();
+            for index in 0..120u32{
+                // A moving region avoids measuring a completely identical input.
+                let sample_index=(index as usize*271)%frame.len();
+                frame[sample_index]=index as u8;
+                encoder.write_rgba(&frame,index)?;
+            }
+            encoder.finish()?;
+            let seconds=begin.elapsed().as_secs_f64();drop(encoder);
+            let bytes=std::fs::metadata(&output).map_err(|e|e.to_string())?.len();
+            if bytes<1024{return Err("Encoder produced an unexpectedly small output".into());}
+            Ok((120./seconds,bytes))
+        })();
+        let _=std::fs::remove_file(output);
+        result
+    }
+    #[test]
+    #[ignore = "Windows only: measure actual AVC RGB32 versus automatic NV12 negotiation"]
+    fn round19_h264_1080p_encoder_input_ab_comparison(){
+        let (compatible_fps,compatible_bytes)=compare_encoder_input(VideoCodec::H264,
+            EncoderInputPreference::Compatible).expect("RGB32 H.264 encoder unavailable");
+        let (auto_fps,auto_bytes)=compare_encoder_input(VideoCodec::H264,
+            EncoderInputPreference::Auto).expect("Auto H.264 encoder unavailable");
+        eprintln!("Round 19 H.264 native encode: RGB32 {:.1} fps / {:.2} MB, auto {:.1} fps / {:.2} MB; compare output fidelity too",
+            compatible_fps,compatible_bytes as f64/1_000_000.,auto_fps,auto_bytes as f64/1_000_000.);
+    }
+    #[test]
+    #[ignore = "Windows only: requires a compatible HEVC encoder and NV12 input"]
+    fn round19_hevc_1080p_encoder_throughput(){
+        let (fps,bytes)=compare_encoder_input(VideoCodec::Hevc,EncoderInputPreference::Nv12)
+            .expect("HEVC encode unavailable; confirm Windows codec/GPU support");
+        eprintln!("Round 19 HEVC native encoder: {:.1} fps / {:.2} MB, not end-to-end export FPS",fps,bytes as f64/1_000_000.);
+    }
+
+    #[test]
+    #[ignore = "Uses a hardware decoder and HUELITH_GPU_TEST_VIDEO"]
+    fn native_rgb_decode_surface_is_gpu_resident(){
+        let path=std::env::var("HUELITH_GPU_TEST_VIDEO").unwrap();
+        let _runtime=MfRuntime::new().unwrap();
+        let device=super::super::gpu_decode::D3dDecodeDevice::create().unwrap();
+        let mut reader=NativeFrameReader::on_device(Path::new(&path),&device).unwrap();
+        let (sample,w,h)=reader.sample_at(1.).unwrap();
+        let buffer=unsafe{sample.GetBufferByIndex(0)}.unwrap();
+        assert!(buffer.cast::<IMFDXGIBuffer>().is_ok(),"{w} × {h} RGB32 is not a DXGI surface");
     }
 
     #[test]
@@ -1120,6 +1543,31 @@ mod runtime_tests {
         println!("Native Windows roundtrip: {} ({} ms)", output.display(), report.elapsed_ms);
     }
 
+    #[test]
+    fn twenty_four_fps_sources_hold_their_samples_on_a_sixty_fps_timeline(){
+        let _runtime=MfRuntime::new().unwrap();
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let output=std::env::temp_dir().join(format!("huelith-source-cadence-{nonce}.mp4"));
+        transactional_export(&output,96,54,24,|index,pixels|{
+            if index>=24{return Ok(false);}
+            for pixel in pixels.chunks_exact_mut(4){pixel.copy_from_slice(&[20+index as u8*8,70,110,255]);}
+            Ok(true)
+        }).unwrap();
+        let mut reader=NativeFrameReader::open(&output).unwrap();
+        let mut previous:Option<(u32,std::sync::Arc<Vec<u8>>)>=None;
+        for index in 0..60u32{
+            let expected=index*24/60;
+            let (pixels,w,h)=reader.frame_at(index as f64/60.).unwrap();
+            assert_eq!((w,h),(96,54));
+            assert!((pixels[0] as i32-(20+expected*8) as i32).abs()<=6,"Wrong source frame at output {index}");
+            if let Some((prior,frame))=&previous{
+                assert_eq!(std::sync::Arc::ptr_eq(frame,&pixels),*prior==expected,"Source cadence at output {index}");
+            }
+            previous=Some((expected,pixels));
+        }
+        drop(previous);drop(reader);std::fs::remove_file(output).unwrap();
+    }
+
     fn wave(path:&Path){
         let rate=44100u32;let count=rate*3;let mut bytes=Vec::new();
         bytes.extend_from_slice(b"RIFF");bytes.extend_from_slice(&(36+count*2).to_le_bytes());bytes.extend_from_slice(b"WAVEfmt ");
@@ -1128,6 +1576,34 @@ mod runtime_tests {
         bytes.extend_from_slice(b"data");bytes.extend_from_slice(&(count*2).to_le_bytes());
         for n in 0..count {let t=n as f64/rate as f64;let sample=if (1.0..1.5).contains(&t){(t*440.*std::f64::consts::TAU).sin()*0.4}else{0.};bytes.extend_from_slice(&((sample*32767.) as i16).to_le_bytes());}
         std::fs::write(path,bytes).unwrap();
+    }
+    #[test]
+    fn pitch_preservation_reaches_native_preview_and_wav_export(){
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let input=std::env::temp_dir().join(format!("huelith-tone-{nonce}.wav"));wave(&input);
+        let output=std::env::temp_dir().join(format!("huelith-retimed-{nonce}.wav"));
+        let source=super::super::AudioSource{
+            path:input.display().to_string(),required:true,source_in:0.8,duration:0.5,volume:1.,maintain_pitch:true,
+            source_map:vec![super::super::stream::SourceKey{time:0.,source:0.8},super::super::stream::SourceKey{time:0.5,source:1.8}],
+            ..Default::default()
+        };
+        mix_wav(&output,std::slice::from_ref(&source),0.5,&std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let bytes=std::fs::read(&output).unwrap();
+        assert_eq!(bytes.len(),44+24_000*4);
+        fn cycles(bytes:&[u8])->usize {
+            let left=bytes.chunks_exact(4).map(|n|i16::from_le_bytes([n[0],n[1]])).collect::<Vec<_>>();
+            left.windows(2).filter(|n|n[0]<0&&n[1]>=0).count()
+        }
+        let export_cycles=cycles(&bytes[44+7_200*4..44+12_000*4]);
+        assert!((43..=45).contains(&export_cycles),"WAV pitch was {export_cycles} crossings per 100 ms");
+        let mut preview=PreviewMixer::new(&[source]).unwrap();
+        let packet=preview.read(7_200,4_800).unwrap();
+        let header=u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+        let preview_cycles=cycles(&packet[(4+header+3)&!3..]);
+        assert!((43..=45).contains(&preview_cycles),"Seeked preview pitch was {preview_cycles} crossings per 100 ms");
+        drop(preview);
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
     #[test]
     fn preview_audio_starts_at_a_mid_clip_seek_and_keeps_pcm_windows_contiguous(){
@@ -1157,6 +1633,38 @@ mod runtime_tests {
         let earlier=preview.read(4800,4800).unwrap();
         assert!(decode(&earlier).1.iter().all(|&sample|sample==0));
     }
+    #[test]
+    fn track_dynamics_limit_a_summed_bus_and_match_export_pcm(){
+        let folder=Path::new(env!("CARGO_MANIFEST_DIR")).join("../output/media-qa");
+        std::fs::create_dir_all(&folder).unwrap();
+        let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let wav=folder.join(format!("track-dynamics-{nonce}.wav"));
+        wave(&wav);
+        let source:super::super::AudioSource=serde_json::from_value(serde_json::json!({
+            "path":wav,"sourceIn":1.0,"start":0.0,"duration":0.5,"volume":1.0,"fadeIn":0.0,"fadeOut":0.0,
+            "required":true,"trackId":"dialogue","buses":[{"id":"dialogue","dynamics":{"highPassHz":75,
+                "compressor":{"thresholdDb":-24,"ratio":3,"attackMs":10,"releaseMs":140,"makeupDb":6},"limiterDb":-12}}]
+        })).unwrap();
+        let mut sources=[source.clone(),source];
+        super::super::stream::validate_audio_sources(&mut sources).unwrap();
+        let mut preview=PreviewMixer::new(&sources).unwrap();
+        let mut export=AudioMixer::new(&sources);
+        let frame_count=24000;
+        let packet=preview.read(0,frame_count).unwrap();
+        let size=u32::from_le_bytes(packet[0..4].try_into().unwrap()) as usize;
+        let levels:Vec<std::collections::HashMap<String,f32>>=serde_json::from_slice(&packet[4..4+size]).unwrap();
+        let samples=&packet[(4+size+3)&!3..];
+        assert_eq!(samples,export.block(0,u64::from(frame_count)).unwrap());
+        let ceiling=10f32.powf(-12./20.);
+        let peak=levels.iter().map(|block|block["dialogue"]).fold(0f32,f32::max);
+        assert!((peak-ceiling).abs()<1e-5,"Processed meter should meet the summed bus ceiling: {peak}");
+        let mut dry=sources;
+        dry.iter_mut().for_each(|clip|clip.buses.clear());
+        let dry=AudioMixer::new(&dry).block(0,u64::from(frame_count)).unwrap();
+        let max=dry.chunks_exact(2).map(|sample|i16::from_le_bytes([sample[0],sample[1]]).unsigned_abs()).max().unwrap();
+        assert!(max>24000,"Bypass should preserve the original louder mix: {max}");
+        std::fs::remove_file(wav).unwrap();
+    }
     fn streamed(config:super::super::stream::StreamConfig,cancel_at:Option<u32>)->Result<ExportReport,String>{
         use super::super::stream::ExportPacket;
         let (tx,rx)=std::sync::mpsc::sync_channel(2);let (ready_tx,ready_rx)=std::sync::mpsc::channel();
@@ -1181,7 +1689,7 @@ mod runtime_tests {
         let wav=folder.join(format!("repeat-source-{nonce}.wav"));wave(&wav);
         let output=folder.join(format!("repeat-export-{nonce}.mp4"));
         let config=StreamConfig{output_path:output.display().to_string(),width:160,height:90,
-            fps:30,frame_count:60,bitrate:Some(1_000_000),audio:vec![AudioSource{
+            fps:30,frame_count:60,bitrate:Some(1_000_000),codec:Default::default(),encoder_input:Default::default(),audio:vec![AudioSource{
                 path:wav.display().to_string(),start:0.,source_in:0.,duration:2.,volume:1.,required:true,
                 ..Default::default()}]};
         let (tx,rx)=std::sync::mpsc::sync_channel(2);
@@ -1227,7 +1735,7 @@ mod runtime_tests {
         let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();let wav=folder.join(format!("beep-{nonce}.wav"));wave(&wav);
         let output=folder.join(format!("audio-sync-{nonce}.mp4"));
         let mut config=StreamConfig{output_path:output.display().to_string(),width:320,height:180,fps:30,frame_count:60,bitrate:None,
-            audio:vec![AudioSource{path:wav.display().to_string(),start:0.5,source_in:0.75,duration:1.5,volume:0.8,fade_in:0.05,fade_out:0.1,required:true,..Default::default()}]};
+            codec:Default::default(),encoder_input:Default::default(),audio:vec![AudioSource{path:wav.display().to_string(),start:0.5,source_in:0.75,duration:1.5,volume:0.8,fade_in:0.05,fade_out:0.1,required:true,..Default::default()}]};
         super::super::stream::validate_stream(&mut config).unwrap();
         config.output_path=super::super::validate_output_path(None,&config.output_path).unwrap().display().to_string();
         let report=streamed(config.clone(),None).unwrap();assert!(report.audio_included);assert_eq!(report.frames_written,60);
@@ -1264,7 +1772,7 @@ mod runtime_tests {
                 "duck":[{"start":0.22,"end":0.34,"amount":0.75,"attack":0.0,"release":0.0}]}]
         })).unwrap();
         let mut config=StreamConfig{output_path:output.display().to_string(),width:160,height:90,fps:30,
-            frame_count:30,bitrate:Some(1_000_000),audio:vec![source]};
+            frame_count:30,bitrate:Some(1_000_000),codec:Default::default(),encoder_input:Default::default(),audio:vec![source]};
         super::super::stream::validate_stream(&mut config).unwrap();
         let report=streamed(config,None).unwrap();
         assert_eq!(report.frames_written,30);
@@ -1291,7 +1799,7 @@ mod runtime_tests {
         let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         for seconds in [5,30,180] {
             let output=folder.join(format!("stream-{seconds}s-{nonce}.mp4"));
-            let config=StreamConfig{output_path:output.display().to_string(),width:1280,height:720,fps:10,frame_count:seconds*10,bitrate:Some(2_000_000),audio:vec![]};
+            let config=StreamConfig{output_path:output.display().to_string(),width:1280,height:720,fps:10,frame_count:seconds*10,bitrate:Some(2_000_000),codec:Default::default(),encoder_input:Default::default(),audio:vec![]};
             let report=streamed(config,None).unwrap();assert_eq!(report.frames_written,seconds*10);
             let info=probe(&output).unwrap();let duration=info.duration_100ns.unwrap() as f64/10_000_000.;
             assert!((duration-seconds as f64).abs()<0.11,"duration: {duration}");

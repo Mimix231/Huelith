@@ -1,9 +1,40 @@
-import { MAX_TIMELINE, splitClip, trimClip, type VideoClip, type VideoTimeline } from './timeline';
+import { MAX_TIMELINE, MAX_VIDEO_TRACKS, splitClip, trimClip, type VideoClip, type VideoTimeline } from './timeline';
 
 export function linkedSelection(timeline:VideoTimeline,ids:readonly string[]):string[]{
   const selected=new Set(ids);
-  const links=new Set(timeline.clips.filter(clip=>selected.has(clip.id)&&clip.linkId).map(clip=>clip.linkId));
-  return [...selected,...timeline.clips.filter(clip=>!selected.has(clip.id)&&links.has(clip.linkId)).map(clip=>clip.id)];
+  const byId=new Map(timeline.clips.map(clip=>[clip.id,clip]));
+  const links=new Map<string,VideoClip[]>(),groups=new Map<string,VideoClip[]>();
+  for(const clip of timeline.clips){
+    for(const [key,items] of [[clip.linkId,links],[clip.groupId,groups]] as const)if(key){
+      const batch=items.get(key)??[];batch.push(clip);items.set(key,batch);
+    }
+  }
+  for(const id of selected){
+    const clip=byId.get(id);
+    if(clip?.linkId){for(const peer of links.get(clip.linkId)??[])selected.add(peer.id);links.delete(clip.linkId);}
+    if(clip?.groupId){for(const peer of groups.get(clip.groupId)??[])selected.add(peer.id);groups.delete(clip.groupId);}
+  }
+  return [...selected];
+}
+
+export function groupVideoClips(timeline:VideoTimeline,ids:readonly string[],remove=false):VideoTimeline {
+  const selected=new Set(linkedSelection(timeline,ids));
+  const clips=timeline.clips.filter(clip=>selected.has(clip.id));
+  const locked=new Set(timeline.tracks.filter(track=>track.locked).map(track=>track.id));
+  if(!clips.length||!remove&&clips.length<2||clips.some(clip=>locked.has(clip.trackId)))return timeline;
+  const groupId=remove?undefined:crypto.randomUUID();
+  return {...timeline,clips:timeline.clips.map(clip=>selected.has(clip.id)?{...clip,groupId}:clip)};
+}
+
+/** Move one side of a linked sound/picture boundary without slipping either
+ * source clock. Both clips retain their A/V link for later moves and edits. */
+export function trimLinkedBoundary(timeline:VideoTimeline,id:string,kind:'video'|'audio',edge:'left'|'right',time:number,fps:number):VideoTimeline {
+  const clip=timeline.clips.find(clip=>clip.id===id);
+  if(!clip?.linkId||!Number.isFinite(time)||fps<=0)return timeline;
+  const candidates=timeline.clips.filter(item=>item.linkId===clip.linkId&&timeline.tracks.some(track=>track.id===item.trackId&&track.kind===kind));
+  if(candidates.length!==1)return timeline;
+  const target=candidates[0],boundary=edge==='left'?target.start:target.start+target.duration;
+  return trimClip(timeline,target.id,edge,Math.round(time*fps)/fps-boundary,1/fps);
 }
 
 /** A ripple edit divides a linked pair into independently editable takes. */
@@ -28,6 +59,8 @@ export function linkClips(timeline:VideoTimeline,ids:readonly string[],unlink=fa
 
 export function splitLinkedClips(timeline:VideoTimeline,ids:readonly string[],at:number,minimum:number){
   const members=new Set(linkedSelection(timeline,ids));
+  const locked=new Set(timeline.tracks.filter(track=>track.locked).map(track=>track.id));
+  if(timeline.clips.some(clip=>members.has(clip.id)&&clip.groupId&&locked.has(clip.trackId)))return {timeline,ids:[]};
   const group=timeline.clips.filter(clip=>members.has(clip.id)&&at>clip.start+1e-7&&at<clip.start+clip.duration-1e-7);
   const blocked=new Set(group.filter(clip=>clip.linkId&&(
     at-clip.start<minimum-1e-7||clip.start+clip.duration-at<minimum-1e-7||
@@ -76,7 +109,8 @@ export function deleteClips(timeline: VideoTimeline, ids: readonly string[], rip
   const linked=linkedSelection(timeline,ids);
   const removed = editableClips(timeline, linked);
   if(removed.length!==linked.length&&linked.some(id=>!ids.includes(id)))return timeline;
-  if(removed.length!==linked.length&&removed.some(clip=>clip.linkId&&timeline.clips.some(item=>item.linkId===clip.linkId&&!removed.includes(item))))return timeline;
+  if(removed.length!==linked.length&&removed.some(clip=>timeline.clips.some(item=>
+    (clip.linkId&&item.linkId===clip.linkId||clip.groupId&&item.groupId===clip.groupId)&&!removed.includes(item))))return timeline;
   if (!removed.length) return timeline;
   const removedIds = new Set(removed.map(clip => clip.id));
   const remaining = timeline.clips.filter(clip => !removedIds.has(clip.id));
@@ -104,20 +138,25 @@ export function deleteClips(timeline: VideoTimeline, ids: readonly string[], rip
       &&shared.some(gap=>clip.start<gap.end-1e-7&&clip.start+clip.duration>gap.start+1e-7))))return timeline;
     for(const track of sync)gaps.set(track.id,shared);
   }
-  const shiftByLink=new Map<string,number>();
+  const shiftByRelation=new Map<string,number>();
+  let separatesClips=false;
   const shifted=remaining.map(clip => {
     const shift = gaps.get(clip.trackId)?.reduce((sum, gap) => gap.end <= clip.start + 1e-7 ? sum + gap.end - gap.start : sum, 0) ?? 0;
-    if(clip.linkId&&!shiftByLink.has(clip.linkId))shiftByLink.set(clip.linkId,shift);
+    for(const relation of [clip.linkId&&`link:${clip.linkId}`,clip.groupId&&`group:${clip.groupId}`])if(relation){
+      const first=shiftByRelation.get(relation);
+      if(first===undefined)shiftByRelation.set(relation,shift);
+      else if(Math.abs(first-shift)>1e-7)separatesClips=true;
+    }
     return shift ? { ...clip, start: Math.max(0, clip.start - shift) } : clip;
   });
-  if(shifted.some((clip,index)=>clip.linkId&&Math.abs(remaining[index].start-clip.start-(shiftByLink.get(clip.linkId)??0))>1e-7))return timeline;
+  if(separatesClips)return timeline;
   return { ...timeline, clips: shifted };
 }
 
 export function moveSelectedClips(timeline: VideoTimeline, ids: readonly string[], anchorId: string, delta: number, targetId: string): VideoTimeline {
   const members=linkedSelection(timeline,ids);
   const clips = editableClips(timeline, members);
-  if(members.length!==clips.length&&clips.some(clip=>clip.linkId))return timeline;
+  if(members.length!==clips.length&&clips.some(clip=>clip.linkId||clip.groupId))return timeline;
   const anchor = clips.find(clip => clip.id === anchorId);
   if (!anchor) return timeline;
   const anchorIndex = timeline.tracks.findIndex(track => track.id === anchor.trackId);
@@ -157,16 +196,18 @@ export function pasteClips(timeline: VideoTimeline, clipboard: ClipClipboard, at
       && !Array.from(destinations.values()).includes(track.id));
     let target = compatible.find(track => track.id === original.id) ?? compatible[0];
     if (!target) {
-      if (tracks.length >= 24) throw Error('There is no compatible unlocked track for the copied clips.');
+      if (tracks.length >= MAX_VIDEO_TRACKS) throw Error('There is no compatible unlocked track for the copied clips.');
       target = { ...original, id: crypto.randomUUID(), locked: false, muted: false };
       tracks.push(target);
     }
     destinations.set(clip.trackId, target.id);
   }
-  const links=new Map<string,string>();
+  const links=new Map<string,string>(),groups=new Map<string,string>();
   const pasted = clips.map(clip => {
     if(clip.linkId&&!links.has(clip.linkId))links.set(clip.linkId,crypto.randomUUID());
+    if(clip.groupId&&!groups.has(clip.groupId))groups.set(clip.groupId,crypto.randomUUID());
     return { ...clip, id: crypto.randomUUID(), linkId:clip.linkId?links.get(clip.linkId):undefined,
+      groupId:clip.groupId?groups.get(clip.groupId):undefined,
       start: start + clip.start - earliest, trackId: destinations.get(clip.trackId)! };
   });
   return { timeline: { ...timeline, tracks, clips: [...timeline.clips, ...pasted] }, ids: pasted.map(clip => clip.id) };

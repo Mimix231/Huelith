@@ -6,7 +6,7 @@ const {loadTypeScript}=require('./helpers/load-typescript.cjs');
 const root=path.resolve(__dirname,'..');
 const read=name=>fs.readFileSync(path.join(root,name),'utf8');
 const {staticExportSignature}=loadTypeScript(path.join(root,'src/editor/video/export-static-scene.ts'));
-const {clampPredictedMatte,matteToRgba}=loadTypeScript(path.join(root,'src/editor/effects/birefnet-matte.ts'));
+const {projectForegroundLogits,matteToRgba}=loadTypeScript(path.join(root,'src/editor/effects/birefnet-matte.ts'));
 const defaultClip={id:'still',trackId:'video',assetId:'a',start:0,sourceIn:0,duration:10,volume:1,
   opacity:1,fadeIn:0,fadeOut:0,x:0,y:0,scale:1,rotation:0};
 const timeline={assets:[{id:'a',kind:'image',name:'Photo',path:'still.png',duration:10}],
@@ -28,18 +28,20 @@ test('never reuse changing video, animated images, fades, animated effects, mask
   ];
   for(const variant of variants)assert.equal(staticExportSignature({...timeline,...variant},.5),null,JSON.stringify(variant));
 });
-test('AI matting cannot restore already-transparent pixels',()=>{
-  const mask=clampPredictedMatte([255,230,80,255],new Uint8ClampedArray([
-    1,1,1,0, 1,1,1,20, 1,1,1,150, 1,1,1,255,
-  ]),2,2);
-  assert.deepEqual([...mask],[0,20,80,255]);
+test('BiRefNet uses positive logits for foreground and preserves source edge coverage',()=>{
+  const source={width:2,height:2,data:new Uint8ClampedArray([
+    1,1,1,0, 1,1,1,20, 220,220,220,255, 1,1,1,255,
+  ])};
+  const mask=projectForegroundLogits([100,100,-100,0],2,2,source,source);
+  assert.deepEqual([...mask],[0,255,0,128]);
   const rgba=matteToRgba(mask);assert.equal(rgba.length,16);
   assert.deepEqual([...rgba.slice(0,4)],[255,255,255,0]);
 });
-test('mask validation blocks invalid dimensions/data and NaN predictions',()=>{
-  assert.throws(()=>clampPredictedMatte([],[],0,1),/dimensions/);
-  assert.throws(()=>clampPredictedMatte([1],[0,0,0,255],2,2),/length/);
-  assert.equal(clampPredictedMatte([NaN],[255,255,255,255],1,1)[0],0);
+test('matting rejects invalid or empty predictions without clearing the layer',()=>{
+  const source={width:1,height:1,data:new Uint8ClampedArray([1,1,1,255])};
+  assert.throws(()=>projectForegroundLogits([],0,1,source,source),/dimensions/);
+  assert.throws(()=>projectForegroundLogits([NaN],1,1,source,source),/foreground values/);
+  assert.throws(()=>projectForegroundLogits([-5],1,1,source,source),/No confident subject/);
 });
 test('Cutout UI connects AI to editable base mask and keeps manual brushes',()=>{
   const ui=read('src/components/CutoutWorkspace.tsx');

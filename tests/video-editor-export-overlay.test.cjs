@@ -13,7 +13,8 @@ test('Video Editor opens one native export overlay, not the old floating error/s
  assert.doesNotMatch(workspace,/VideoExportActivity/);
  assert.equal(fs.existsSync(path.join(root,'src/components/VideoExportActivity.tsx')),false);
  const manifest=JSON.parse(read('scripts/obsolete-migration-files.json'));
- assert.ok(manifest.obsolete.includes('src/components/VideoExportActivity.tsx'));
+ assert.ok(manifest.retired.includes('src/components/VideoExportActivity.tsx'));
+ assert.deepEqual(manifest.obsolete,[],'Startup is not a source deletion migration');
 });
 
 test('five-step native export flow validates BEFORE Save As and only queues AFTER user chooses destination',()=>{
@@ -49,7 +50,7 @@ test('shadow-only SVG valley art is isolated per state, vector-based, and valid 
 
 test('source types and native job pipeline include audio preference and real output acknowledgement',()=>{
  const ui=read('src/components/VideoEditorExportOverlay.tsx');
- assert.match(ui,/includeAudio\}\;/);
+ assert.match(ui,/includeAudio,range\}\;/);
  const delivery=read('src/editor/video/delivery.ts');
  const exporter=read('src/editor/video/export-timeline.ts');
  const plan=read('src/editor/video/native-timeline-export.ts');

@@ -13,9 +13,13 @@ mod filter_lut;
 mod authored_transition;
 mod effect_registry;
 mod silhouette_outline;
+#[cfg(windows)]mod emoji_text;
 mod spatial_effects;
 mod retained_gpu;
 #[cfg(windows)]mod decode_ahead;
+#[cfg(windows)]mod render_worker;
+#[cfg(windows)]mod dxgi_compositor;
+#[cfg(windows)]mod dxgi_export;
 use super::{stream::{self,ExportPacket,StreamConfig},ExportReport,validate_output_path,validate_source_file};
 
 #[derive(Default)]
@@ -79,8 +83,9 @@ struct NativeRecipe {id:String,group:String,reveal:NativeReveal,#[serde(default)
 #[derive(Clone,Debug,Deserialize)]
 struct NativeTimePoint {time:f64,source:f64}
 #[derive(Clone,Debug,Deserialize)]
+#[serde(rename_all="camelCase")]
 struct NativeCut {start:f64,end:f64,kind:String,direction:String,
-  #[serde(default)]native_recipe:Option<NativeRecipe>}
+  #[serde(default,alias="native_recipe")]native_recipe:Option<NativeRecipe>}
 #[derive(Clone,Debug,Deserialize)]
 struct NativeAnimationSpan {id:String,start:f64,duration:f64}
 #[derive(Clone,Debug,Deserialize,Default)]
@@ -94,6 +99,8 @@ pub struct NativeVisualClip {
     id:String, path:String, kind:String,
     start:f64, duration:f64, source_in:f64,
     x:f64,y:f64,scale:f64,scale_y:f64,rotation:f64,
+    #[serde(default)]anchor_x:Option<f64>,
+    #[serde(default)]anchor_y:Option<f64>,
     opacity:f64,fade_in:f64,fade_out:f64,
     flip_x:bool,flip_y:bool,
     fit:String,
@@ -138,6 +145,9 @@ struct NativeTimelineProgress {
 // Validated operations shared by native preview, PNG and MP4 export.
 // This deliberately uses no browser decoder, Canvas2D, or WebView fallback.
 fn validate_clip_operations(clip:&NativeVisualClip)->Result<(),String>{
+    if [clip.anchor_x,clip.anchor_y].into_iter().flatten().any(|v|!v.is_finite()||!(0. ..=1.).contains(&v)){
+        return Err("Native pivot must be inside the canvas".into());
+    }
     if clip.keyframes.len()>12000 || clip.effects.len()>256 ||clip.source_map.len()>8192 ||
       clip.title.len()>10000{return Err(format!("Native clip {} exceeds operation limits",clip.id));}
     if !matches!(clip.blend_mode.as_str(),""|"source-over"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"soft-light"|"difference"|"lighter"){
@@ -274,6 +284,13 @@ fn animation_offset(id:&str,weight:f64,bounce:f64,shake:f64)->(f64,f64,f64,f64,f
 }
 #[derive(Clone,Copy)]
 struct RenderTransform{x:f64,y:f64,scale:f64,scale_y:f64,rotation:f64,opacity:f64}
+fn anchored(clip:&NativeVisualClip,mut transform:RenderTransform,aspect:f64)->RenderTransform{
+    let x=clip.anchor_x.unwrap_or(0.5)-0.5;let y=clip.anchor_y.unwrap_or(0.5)-0.5;
+    let (sin,cos)=transform.rotation.to_radians().sin_cos();
+    let sx=x*transform.scale*if clip.flip_x{-1.}else{1.};
+    let sy=y*transform.scale_y*if clip.flip_y{-1.}else{1.};
+    transform.x+=x-(cos*sx-sin*sy/aspect);transform.y+=y-(sin*sx*aspect+cos*sy);transform
+}
 fn transform_at(clip:&NativeVisualClip,local:f64)->RenderTransform{
     let mut t=RenderTransform{
       x:keyed_value(&clip.keyframes,"x",local,clip.x),y:keyed_value(&clip.keyframes,"y",local,clip.y),
@@ -429,6 +446,11 @@ fn color_effects(frame:&mut [u8],width:u32,height:u32,clip:&NativeVisualClip,loc
                 if let Some(value)=fields.get(key).and_then(Value::as_f64){fields.insert(key.into(),Value::from(value*scale));}
             }}
             silhouette_outline::apply(frame,width,height,amount*scale,effect.color.as_deref().unwrap_or("#ffffff"),&scaled)?;
+        } else if effect.kind=="sig_0" {
+            let scale=effect.reference_width.map(|r|width as f64/r).unwrap_or(1.);
+            silhouette_outline::hyper_outline(frame,width,height,amount,effect.color.as_deref(),&parameters,scale);
+        } else if effect.kind=="vignette" {
+            spatial_effects::vignette(frame,width,height,amount,&parameters);
         } else if effect.kind=="pixelate" {
             let scale=effect.reference_width.map(|r|width as f64/r).unwrap_or(1.);
             spatial_effects::pixelate(frame,width,height,amount*scale,&parameters,scale);
@@ -531,18 +553,50 @@ fn system_font(family:&str,weight:u16,italic:bool)->Result<Arc<fontdue::Font>,St
     let cache=FONTS.get_or_init(||Mutex::new(HashMap::new()));
     let key=format!("{family}:{weight}:{italic}");
     if let Some(font)=cache.lock().map_err(|_|"Native font cache unavailable")?.get(&key){return Ok(font.clone());}
-    let mut db=fontdb::Database::new();db.load_system_fonts();
-    let id=db.query(&fontdb::Query{families:&[fontdb::Family::Name(family),fontdb::Family::SansSerif],
-      weight:fontdb::Weight(weight),style:if italic{fontdb::Style::Italic}else{fontdb::Style::Normal},
-      ..fontdb::Query::default()}).ok_or_else(||format!("No installed native font for {family}"))?;
-    let parsed=db.with_face_data(id,|data,index|fontdue::Font::from_bytes(data.to_vec(),
-      fontdue::FontSettings{collection_index:index,..Default::default()}))
-      .ok_or_else(||format!("Cannot load native font {family}"))?
-      .map_err(|e|format!("Native font parse error {family}: {e}"))?;
+    let (bytes,index)=crate::font_catalog::font_bytes(family,weight,italic)?;
+    let parsed=fontdue::Font::from_bytes(bytes,
+      fontdue::FontSettings{collection_index:index,..Default::default()})
+      .map_err(|e|format!("Native font parse error for '{family}': {e}"))?;
     let font=Arc::new(parsed);
     cache.lock().map_err(|_|"Native font cache unavailable")?.insert(key,font.clone());
     Ok(font)
 }
+/// Kerning is part of the font's own metrics. Without it native titles can
+/// acquire different widths and alignment from the editor (AV, To, Wa, etc.).
+#[cfg(windows)]
+fn native_line_advance(font:&fontdue::Font,line:&str,size:f32,spacing:f32)->f64{
+    let mut width=0.0_f64;
+    let mut previous=None;
+    for c in line.chars().take(4096){
+        if let Some(left)=previous{width+=font.horizontal_kern(left,c,size).unwrap_or_default() as f64;}
+        width+=font.metrics(c,size).advance_width as f64+spacing as f64;
+        previous=Some(c);
+    }
+    width
+}
+
+/// Wrap at word boundaries using the same width constraint as browser titles.
+/// Keep long words intact; the existing final size fit handles that case.
+#[cfg(windows)]
+fn native_wrap_lines(font:&fontdue::Font,text:&str,size:f32,spacing:f32,max_width:f64)->Vec<String>{
+    let mut lines=Vec::new();
+    for paragraph in text.split('\n') {
+        if lines.len()>=30{break;}
+        let mut line=String::new();
+        for word in paragraph.split_whitespace(){
+            let candidate=if line.is_empty(){word.to_owned()}else{format!("{line} {word}")};
+            if !line.is_empty()&&native_line_advance(font,&candidate,size,spacing)>max_width {
+                lines.push(std::mem::take(&mut line));
+                if lines.len()>=30{break;}
+                line=word.to_owned();
+            }else{line=candidate;}
+        }
+        if lines.len()<30{lines.push(line);}
+    }
+    if lines.is_empty(){lines.push(String::new());}
+    lines
+}
+
 #[cfg(windows)]
 fn render_synthetic(clip:&NativeVisualClip,width:u32,height:u32,time:f64)->Result<Vec<u8>,String>{
     let mut output=vec![0u8;width as usize*height as usize*4];
@@ -590,31 +644,56 @@ fn render_synthetic(clip:&NativeVisualClip,width:u32,height:u32,time:f64)->Resul
     }
     if clip.kind=="title"{
         let style=clip.text_style.as_ref();
-        let font=system_font(style.and_then(|s|s.font_family.as_deref()).unwrap_or("Segoe UI"),
-            style.and_then(|s|s.font_weight).unwrap_or(700),style.is_some_and(|s|s.italic))?;
-        let mut size=style.and_then(|s|s.font_size).unwrap_or(54.).clamp(1.,400.) as f32;
+        let size=style.and_then(|s|s.font_size).unwrap_or(54.).clamp(1.,400.) as f32;
         let color=rgb_from_hex(style.and_then(|s|s.color.as_deref()).unwrap_or("#ffffff"));
         let letter_spacing=style.and_then(|s|s.letter_spacing).unwrap_or(0.) as f32;
         let reveal=style.and_then(|s|s.reveal).map(|seconds|(time-clip.start).max(0.)/seconds);
-        let lines:Vec<&str>=clip.title.lines().take(30).collect();
-        // Text width is a project-relative fraction in the video authoring model.
-        // Apply it to glyph metrics rather than ignoring it during native export.
         let maximum_width=style.and_then(|s|s.width).filter(|w|w.is_finite()&&*w>0.0)
             .map(|w|if w<=1.0{w*width as f64}else{w}).unwrap_or(width as f64*0.94)
             .clamp(1.0,width as f64);
-        let widest=lines.iter().map(|line|line.chars().take(4096)
-            .map(|c|font.metrics(c,size).advance_width as f64+letter_spacing as f64).sum::<f64>())
+        let lineheight=size as f64*style.and_then(|s|s.line_height).unwrap_or(1.2);
+        // Colour-only installed emoji fonts are not necessarily readable by
+        // fontdue. Route them to a proper colour glyph renderer first.
+        if emoji_text::has_emoji(&clip.title) {
+            use unicode_segmentation::UnicodeSegmentation;
+            let visible_text=if let Some(progress)=reveal {
+                let clusters:Vec<&str>=clip.title.graphemes(true).collect();
+                let count=((clusters.len() as f64)*progress.clamp(0.,1.)).ceil() as usize;
+                clusters.into_iter().take(count).collect::<String>()
+            }else{clip.title.clone()};
+            let background=style.and_then(|s|s.background.as_deref())
+                .filter(|c|c.len()==7&&c.starts_with('#')&&c[1..].bytes().all(|h|h.is_ascii_hexdigit()))
+                .map(rgb_from_hex);
+            let options=emoji_text::TextOptions {
+                family:style.and_then(|s|s.font_family.as_deref()).unwrap_or("Segoe UI"),
+                size,weight:style.and_then(|s|s.font_weight).unwrap_or(700),
+                italic:style.is_some_and(|s|s.italic),color,
+                line_height:lineheight as f32,letter_spacing,
+                max_width:maximum_width as usize,align:style.and_then(|s|s.align.as_deref()).unwrap_or("center"),background,
+            };
+            emoji_text::draw(&mut output,width,height,&visible_text,&options)?;
+            if let Some(stroke)=style.and_then(|s|s.stroke.as_deref()) {
+                let stroke_width=style.and_then(|s|s.stroke_width).unwrap_or(0.);
+                if stroke_width>0. {
+                    silhouette_outline::apply(&mut output,width,height,stroke_width.min(200.),stroke,&Value::Null)?;
+                }
+            }
+            return Ok(output);
+        }
+        let font=system_font(style.and_then(|s|s.font_family.as_deref()).unwrap_or("Segoe UI"),
+            style.and_then(|s|s.font_weight).unwrap_or(700),style.is_some_and(|s|s.italic))?;
+        let mut size=size;
+        let lines=native_wrap_lines(&font,&clip.title,size,letter_spacing,maximum_width);
+        let widest=lines.iter().map(|line|native_line_advance(&font,line,size,letter_spacing))
             .fold(0.0_f64,f64::max);
         if widest>maximum_width {size=(size as f64*maximum_width/widest).max(1.0) as f32;}
         let lineheight=size as f64*style.and_then(|s|s.line_height).unwrap_or(1.2);
         let initial_baseline=height as f64/2.-lineheight*(lines.len() as f64-1.)*0.5+size as f64*0.35;
-        // Existing template backgrounds are an authored visual element; honor
-        // them in the native frame instead of suppressing unused-field warnings.
         if let Some(background)=style.and_then(|s|s.background.as_deref())
             .filter(|c|c.len()==7&&c.starts_with('#')&&c[1..].bytes().all(|c|c.is_ascii_hexdigit())){
             let fill=rgb_from_hex(background);
             let padding=(size as f64*0.23).max(4.0);
-            let rect_w=(maximum_width+2.0*padding).min(width as f64);
+            let rect_w=(widest.min(maximum_width)+2.0*padding).min(width as f64);
             let rect_h=(lineheight*lines.len() as f64+2.0*padding).min(height as f64);
             let left=((width as f64-rect_w)*0.5).max(0.0) as usize;
             let top=((height as f64-rect_h)*0.5).max(0.0) as usize;
@@ -629,12 +708,14 @@ fn render_synthetic(clip:&NativeVisualClip,width:u32,height:u32,time:f64)->Resul
         let mut visible=reveal.map(|v|((clip.title.chars().count() as f64)*v.clamp(0.,1.)).ceil() as usize).unwrap_or(usize::MAX);
         for (index,line) in lines.iter().enumerate(){
             let characters:Vec<char>=line.chars().take(4096).collect();
-            let advance:f64=characters.iter().map(|c|font.metrics(*c,size).advance_width as f64+letter_spacing as f64).sum();
+            let advance=native_line_advance(&font,line,size,letter_spacing);
             let align=style.and_then(|s|s.align.as_deref()).unwrap_or("center");
             let mut pen_x=match align{"left"=>width as f64*0.075,"right"=>width as f64*0.925-advance,_=>(width as f64-advance)*0.5};
             let baseline=initial_baseline+index as f64*lineheight;
+            let mut previous=None;
             for c in characters{
                 if visible==0{break;} visible=visible.saturating_sub(1);
+                if let Some(left)=previous {pen_x+=font.horizontal_kern(left,c,size).unwrap_or_default() as f64;}
                 let (metrics,bitmap)=font.rasterize(c,size);
                 let top=(baseline-metrics.ymin as f64-metrics.height as f64).round() as i64;
                 let left=(pen_x+metrics.xmin as f64).round() as i64;
@@ -649,6 +730,7 @@ fn render_synthetic(clip:&NativeVisualClip,width:u32,height:u32,time:f64)->Resul
                     output[pos+3]=(total*255.).round().clamp(0.,255.) as u8;
                 }}
                 pen_x+=metrics.advance_width as f64+letter_spacing as f64;
+                previous=Some(c);
             }
             visible=visible.saturating_sub(1);
         }
@@ -987,7 +1069,7 @@ fn composite_layer(output:&mut [u8],out_w:u32,out_h:u32,source:&[u8],src_w:u32,s
     clip:&NativeVisualClip,time:f64){
     let alpha=opacity(clip,time);
     if alpha<=0. {return;}
-    let mut transform=transform_at(clip,time-clip.start);
+    let mut transform=anchored(clip,transform_at(clip,time-clip.start),out_w as f64/out_h as f64);
     authored_transition::motion(clip,time,&mut transform);
     let (crop_x,crop_y,crop_w,crop_h)=(clip.crop[0],clip.crop[1],clip.crop[2],clip.crop[3]);
     let (cropped_w,cropped_h)=(src_w as f64*crop_w,src_h as f64*crop_h);
@@ -1052,7 +1134,7 @@ fn gpu_clip_supported(clip:&NativeVisualClip,time:f64)->bool{
 }
 
 fn gpu_geometry(clip:&NativeVisualClip,time:f64,width:u32,height:u32,sw:u32,sh:u32)->[f32;20]{
-    let mut transform=transform_at(clip,time-clip.start);
+    let mut transform=anchored(clip,transform_at(clip,time-clip.start),width as f64/height as f64);
     authored_transition::motion(clip,time,&mut transform);
     let (cw,ch)=(sw as f64*clip.crop[2],sh as f64*clip.crop[3]);
     let factor=if clip.fit=="fill"{(width as f64/cw).max(height as f64/ch)}else{(width as f64/cw).min(height as f64/ch)};
@@ -1066,9 +1148,27 @@ fn gpu_geometry(clip:&NativeVisualClip,time:f64,width:u32,height:u32,sw:u32,sh:u
 }
 
 #[cfg(windows)]
-fn gpu_frame(renderer:&mut retained_gpu::Renderer,clips:&[NativeVisualClip],sources:&mut HashMap<String,PixelSource>,
+fn gpu_filter(clip:&NativeVisualClip,time:f64,source:(u32,u32),output:(u32,u32))
+    ->Result<Option<retained_gpu::Filter>,String>{
+    let local=time-clip.start;
+    let mut transform=transform_at(clip,local);
+    authored_transition::motion(clip,time,&mut transform);
+    if clip.effects.len()!=1||clip.effects[0].kind!="video-filter"||clip.effects[0].mask.is_some()
+        ||clip.effects[0].keyframes.iter().any(|key|key.parameter!="amount")||clip.grade.is_some()||clip.chroma_key.is_some()
+        ||source!=output||clip.crop!=[0.,0.,1.,1.]||transform.scale!=1.||transform.scale_y!=1.||transform.rotation!=0.
+        ||(transform.x*output.0 as f64).fract().abs()>=1e-6||(transform.y*output.1 as f64).fract().abs()>=1e-6 {
+        return Ok(None);
+    }
+    let effect=&clip.effects[0];
+    let (key,cube)=filter_lut::gpu_cube(&effect.parameters)?;
+    let strength=(keyed_value(&effect.keyframes,"amount",local,effect.amount)/100.).clamp(0.,1.) as f32;
+    Ok(Some(retained_gpu::Filter{key,cube,strength}))
+}
+
+#[cfg(windows)]
+fn gpu_layers(clips:&[NativeVisualClip],sources:&mut HashMap<String,PixelSource>,
     synthetic:&mut HashMap<String,Arc<Vec<u8>>>,time:f64,width:u32,height:u32,background:[u8;3])
-    ->Result<(Vec<u8>,f64,f64),String>{
+    ->Result<(Vec<retained_gpu::Layer>,f64,f64),String>{
     let mut layers=Vec::new();let mut source_ms=0.;let mut compose_ms=0.;
     for clip in clips.iter().filter(|c|active_at(c,time)){
         let start=Instant::now();let local=time-clip.start;
@@ -1086,15 +1186,7 @@ fn gpu_frame(renderer:&mut retained_gpu::Renderer,clips:&[NativeVisualClip],sour
         };
         source_ms+=start.elapsed().as_secs_f64()*1000.;let start=Instant::now();
         let graphics=matches!(clip.kind.as_str(),"title"|"shape");
-        let mut transform=transform_at(clip,local);
-        authored_transition::motion(clip,time,&mut transform);
-        let filter=if !graphics&&clip.effects.len()==1&&clip.effects[0].kind=="video-filter"&&clip.effects[0].mask.is_none()
-            &&clip.effects[0].keyframes.iter().all(|k|k.parameter=="amount")&&clip.grade.is_none()&&clip.chroma_key.is_none()
-            &&sw==width&&sh==height&&clip.crop==[0.,0.,1.,1.]&&transform.scale==1.&&transform.scale_y==1.&&transform.rotation==0.
-            &&(transform.x*width as f64).fract().abs()<1e-6&&(transform.y*height as f64).fract().abs()<1e-6{
-            let effect=&clip.effects[0];let (key,cube)=filter_lut::gpu_cube(&effect.parameters)?;
-            Some(retained_gpu::Filter{key,cube,strength:(keyed_value(&effect.keyframes,"amount",local,effect.amount)/100.).clamp(0.,1.) as f32})
-        }else{None};
+        let filter=if graphics{None}else{gpu_filter(clip,time,(sw,sh),(width,height))?};
         if !graphics&&filter.is_none()&&(!clip.effects.is_empty()||clip.grade.is_some()||clip.chroma_key.is_some()){
             color_effects(Arc::make_mut(&mut pixels).as_mut_slice(),sw,sh,clip,local)?;
         }
@@ -1102,22 +1194,41 @@ fn gpu_frame(renderer:&mut retained_gpu::Renderer,clips:&[NativeVisualClip],sour
             geometry:gpu_geometry(clip,time,width,height,sw,sh)});
         compose_ms+=start.elapsed().as_secs_f64()*1000.;
     }
-    let begun=Instant::now();let output=renderer.render(&layers,background)?;
-    Ok((output,source_ms,compose_ms+begun.elapsed().as_secs_f64()*1000.))
+    let _=background;
+    Ok((layers,source_ms,compose_ms))
 }
 
 #[cfg(windows)]
 fn render_plan(plan:NativeTimelinePlan,cancelled:Arc<AtomicBool>,job_id:String,
     progress:impl Fn(NativeTimelineProgress))->Result<ExportReport,String>{
     use std::sync::atomic::Ordering::Relaxed;
+    // Include GPU and encoder initialization in completed export throughput.
+    let start=Instant::now();
     let mut sources:HashMap<String,PixelSource>=HashMap::new();
     let mut synthetic:HashMap<String,Arc<Vec<u8>>>=HashMap::new();
     // Open source readers ONLY when they become visible. Long projects can
     // have hundreds of sequential clips; pre-opening them exhausts decoder
     // memory and prevents a fast native timeline export from starting.
     let destination=validate_output_path(None,&plan.stream.output_path)?;
+    let preference=std::env::var("HUELITH_VIDEO_COMPOSITOR").ok();
+    if preference.as_deref()==Some("dxgi"){
+        return dxgi_export::render(&plan,&destination,cancelled,&job_id,&progress,start);
+    }
+    if preference.is_none()&&plan.stream.encoder_input!=stream::EncoderInputPreference::Compatible&&
+        !std::env::var("HUELITH_ENCODER_INPUT").is_ok_and(|input|input.eq_ignore_ascii_case("rgb32"))&&
+        !std::env::var("HUELITH_VIDEO_DECODE").is_ok_and(|decoder|decoder=="software")&&dxgi_export::supports(&plan){
+        match dxgi_export::render(&plan,&destination,Arc::clone(&cancelled),&job_id,&progress,start){
+            Ok(report)=>return Ok(report),
+            Err(error) if cancelled.load(Relaxed)=>return Err(error),
+            Err(error)=>{
+                eprintln!("D3D11 export unavailable, returning to the retained compositor: {error}");
+                progress(NativeTimelineProgress{job_id:job_id.clone(),completed:0,total:plan.stream.frame_count,
+                    source_ms:0.,composite_ms:0.,encode_ms:0.,backend:"Preparing compatible native export",native:stream::NativeFrameStages::default()});
+            }
+        }
+    }
     let config=plan.stream;
-    let mut gpu=if std::env::var("HUELITH_VIDEO_COMPOSITOR").is_ok_and(|v|v=="reference"){None}
+    let gpu=if preference.as_deref()==Some("reference"){None}
         else{match retained_gpu::Renderer::new(config.width,config.height){
             Ok(renderer)=>{eprintln!("Huelith export GPU: {}",renderer.adapter);Some(renderer)},
             Err(error)=>{eprintln!("Huelith uses its reference compositor: {error}");None}
@@ -1130,12 +1241,16 @@ fn render_plan(plan:NativeTimelinePlan,cancelled:Arc<AtomicBool>,job_id:String,
     let (ready_tx,ready_rx)=mpsc::channel();
     let writer_cancel=cancelled.clone();
     let writer=std::thread::spawn(move||super::windows_mf::stream_export(&writer_dest,&writer_config,rx,writer_cancel,ready_tx));
+    let gpu_available=gpu.is_some();
+    let render_worker=match render_worker::Worker::new(gpu,tx.clone(),Arc::clone(&cancelled),config.frame_count){
+        Ok(worker)=>worker,
+        Err(error)=>{cancelled.store(true,Relaxed);let _=tx.try_send(ExportPacket::Cancel);drop(tx);let _=writer.join();return Err(error);}
+    };
     let mut completed=0u32;
-    let start=Instant::now();
-    let mut pending:VecDeque<(u32,mpsc::Receiver<Result<stream::NativeFrameStages,String>>,f64,f64,Instant,&'static str)>=VecDeque::new();
+    let mut pending:VecDeque<(u32,mpsc::Receiver<Result<stream::NativeFrameStages,String>>,f64,f64,Instant,&'static str,mpsc::Receiver<f64>)>=VecDeque::new();
     let mut last_report=Instant::now()-Duration::from_secs(1);
     let outcome=(||->Result<ExportReport,String>{
-        ready_rx.recv_timeout(Duration::from_secs(60)).map_err(|_|"Native H.264 encoder startup timed out".to_string())??;
+        ready_rx.recv_timeout(Duration::from_secs(60)).map_err(|_|"Native MP4 encoder startup timed out".to_string())??;
         // A long seek/first-frame decode is not a completed video frame. Tell
         // the frontend that native initialization succeeded before decoding.
         progress(NativeTimelineProgress{
@@ -1157,18 +1272,14 @@ fn render_plan(plan:NativeTimelinePlan,cancelled:Arc<AtomicBool>,job_id:String,
                     sources.insert(clip.id.clone(),PixelSource::buffered(clip,plan.range_start,config.fps,config.frame_count,Arc::clone(&cancelled))?);
                 }
             }
-            let eligible=gpu.is_some()&&plan.clips.iter().filter(|c|active_at(c,timestamp)).all(|c|gpu_clip_supported(c,timestamp));
-            let rendered=if eligible{
-                match gpu_frame(gpu.as_mut().unwrap(),&plan.clips,&mut sources,&mut synthetic,timestamp,config.width,config.height,plan.background){
-                    Ok(frame)=>Some(frame),
-                    Err(error)=>{eprintln!("Huelith continues with the reference compositor: {error}");gpu=None;None}
-                }
-            }else{None};
-            let use_gpu=rendered.is_some();
+            let eligible=gpu_available&&plan.clips.iter().filter(|c|active_at(c,timestamp)).all(|c|gpu_clip_supported(c,timestamp));
+            let rendered=if eligible{Some(gpu_layers(&plan.clips,&mut sources,&mut synthetic,timestamp,config.width,config.height,plan.background)?)}else{None};
+            let use_gpu=rendered.as_ref().is_some_and(|(layers,_,_)|layers.len()<=24&&
+                layers.iter().map(|layer|layer.pixels.len()).sum::<usize>()<=256*1024*1024);
             if use_gpu{gpu_frames+=1;}else{reference_frames+=1;}
             let backend=if use_gpu{GPU_BACKEND}else{REFERENCE_BACKEND};
-            let (mut output,mut source_ms,mut composite_ms)=rendered.unwrap_or_else(||
-                (vec![0u8;config.width as usize*config.height as usize*4],0.,0.));
+            let (layers,mut source_ms,mut composite_ms)=rendered.unwrap_or_else(||(Vec::new(),0.,0.));
+            let mut output=if use_gpu{Vec::new()}else{vec![0u8;config.width as usize*config.height as usize*4]};
             if !use_gpu {
             for pixel in output.chunks_exact_mut(4){pixel.copy_from_slice(&[plan.background[0],plan.background[1],plan.background[2],255]);}
             for clip in &plan.clips {
@@ -1220,36 +1331,37 @@ fn render_plan(plan:NativeTimelinePlan,cancelled:Arc<AtomicBool>,job_id:String,
                 synthetic.retain(|id,_|plan.clips.iter().any(|clip|clip.id==*id && clip.start+clip.duration>timestamp));
             }
             let (reply_tx,reply_rx)=mpsc::channel();
-            tx.send(ExportPacket::Frame{index,rgba:output,ack:reply_tx})
-                .map_err(|_|"Native H.264 encoder stopped accepting frames".to_string())?;
-            pending.push_back((index,reply_rx,source_ms,composite_ms,Instant::now(),backend));
-            // A bounded three-frame queue overlaps source decoding with the
-            // encoder; completions remain strictly ordered and verified.
-            if pending.len()>=3 {
-                let (i,reply,decode,compose,submitted,frame_backend)=pending.pop_front().unwrap();
+            let pixels=if use_gpu{render_worker::Pixels::Gpu(layers,plan.background)}else{render_worker::Pixels::Ready(output)};
+            let composition=render_worker.submit(index,pixels,reply_tx)?;
+            pending.push_back((index,reply_rx,source_ms,composite_ms,Instant::now(),backend,composition));
+            // Two bounded three-frame batches let source preparation overlap
+            // GPU readback and encoding instead of stalling at each batch.
+            // Completion acknowledgements remain strictly ordered.
+            if pending.len()>=6 {
+                let (i,reply,decode,compose,submitted,frame_backend,composition)=pending.pop_front().unwrap();
                 let stages=reply.recv_timeout(Duration::from_secs(120))
                     .map_err(|_|"Native encoder frame timed out".to_string())??;
                 completed=i+1;
                 if last_report.elapsed()>=Duration::from_millis(100) {
                     progress(NativeTimelineProgress{
                         job_id:job_id.clone(),completed,total:config.frame_count,source_ms:decode,
-                        composite_ms:compose,encode_ms:submitted.elapsed().as_secs_f64()*1000.,
+                        composite_ms:compose+composition.recv().unwrap_or(0.),encode_ms:submitted.elapsed().as_secs_f64()*1000.,
                         backend:frame_backend,native:stages});
                     last_report=Instant::now();
                 }
             }
         }
-        while let Some((i,reply,decode,compose,submitted,frame_backend))=pending.pop_front(){
+        while let Some((i,reply,decode,compose,submitted,frame_backend,composition))=pending.pop_front(){
             if cancelled.load(Relaxed){return Err("Native export cancelled".into());}
             let stages=reply.recv_timeout(Duration::from_secs(120)).map_err(|_|"Native encoder frame timed out".to_string())??;
             completed=i+1;
             progress(NativeTimelineProgress{
                 job_id:job_id.clone(),completed,total:config.frame_count,source_ms:decode,
-                composite_ms:compose,encode_ms:submitted.elapsed().as_secs_f64()*1000.,
+                composite_ms:compose+composition.recv().unwrap_or(0.),encode_ms:submitted.elapsed().as_secs_f64()*1000.,
                 backend:frame_backend,native:stages});
         }
         let (finish_tx,finish_rx)=mpsc::channel();
-        tx.send(ExportPacket::Finish(finish_tx)).map_err(|_|"Native H.264 encoder stopped before finalizing".to_string())?;
+        tx.send(ExportPacket::Finish(finish_tx)).map_err(|_|"Native MP4 encoder stopped before finalizing".to_string())?;
         let mut report=finish_rx.recv_timeout(Duration::from_secs(300)).map_err(|_|"Native export finalization timed out".to_string())??;
         report.elapsed_ms=start.elapsed().as_millis();
         report.backend=if gpu_frames==0{REFERENCE_BACKEND}else if reference_frames==0{GPU_BACKEND}
@@ -1257,6 +1369,7 @@ fn render_plan(plan:NativeTimelinePlan,cancelled:Arc<AtomicBool>,job_id:String,
         Ok(report)
     })();
     if outcome.is_err(){cancelled.store(true,Relaxed);let _=tx.try_send(ExportPacket::Cancel);}
+    drop(render_worker);
     drop(tx);
     let _=writer.join();
     if outcome.is_ok()&&completed!=config.frame_count {return Err("Native export finished without acknowledging every frame".into());}
@@ -1309,6 +1422,7 @@ mod tests {
                 p.completed,p.total,p.source_ms,p.composite_ms,p.encode_ms,p.backend);}
         }).expect("Production timeline export failed");
         assert_eq!(report.frames_written,frames);
+        println!("EXPORT_BACKEND: {}",report.backend);
         println!("PRODUCTION_TIMELINE: {} frames; {} ms; {:.2} completed FPS; output {}",
             frames,report.elapsed_ms,frames as f64*1000./report.elapsed_ms.max(1) as f64,report.output_path);
     }
@@ -1384,11 +1498,19 @@ mod tests {
         assert!(!output.exists(),"A cancelled partial movie was published");
     }
     fn basic_clip()->NativeVisualClip{NativeVisualClip{id:"clip".into(),path:"unused.mp4".into(),kind:"video".into(),
-      start:0.,duration:2.,source_in:0.,x:0.,y:0.,scale:1.,scale_y:1.,rotation:0.,
+      start:0.,duration:2.,source_in:0.,x:0.,y:0.,scale:1.,scale_y:1.,rotation:0.,anchor_x:None,anchor_y:None,
       opacity:1.,fade_in:0.,fade_out:0.,flip_x:false,flip_y:false,fit:"fit".into(),crop:[0.,0.,1.,1.],title:String::new(),blend_mode:String::new(),
       text_style:None,shape:None,mask:None,chroma_key:None,transition_in:None,transition_out:None,
       keyframes:Vec::new(),animation:NativeAnimation::default(),source_map:Vec::new(),hold_frame:None,
       effects:Vec::new(),grade:None,cut_in:None,cut_out:None}}
+    #[test]fn authored_cut_keeps_its_compiled_recipe_from_the_frontend(){
+        let compiled=serde_json::json!({"start":0.75,"end":1.25,"kind":"effect","direction":"left",
+            "nativeRecipe":{"id":"combo-dissolve","group":"Combo","reveal":{"id":"dissolve","linear":true}}});
+        let mut clip=basic_clip();
+        clip.cut_in=Some(serde_json::from_value(compiled).unwrap());
+        validate_clip_operations(&clip).expect("A compiled effect cut can be exported natively");
+        assert_eq!(authored_transition::gpu_coverage(&clip,1.).unwrap(),0.5);
+    }
     #[test]fn opaque_source_over_blend(){let mut pixel=[20,40,60,255];blend_rgba_pixel(&mut pixel,[220,140,80,128],1.);
       assert_eq!(pixel,[120,90,70,255]);}
     #[test]fn transparent_source_does_not_erase_background(){let mut pixel=[20,40,60,255];blend_rgba_pixel(&mut pixel,[255,255,255,0],1.);
@@ -1398,6 +1520,14 @@ mod tests {
         clip.keyframes=vec![NativeKey{parameter:"x".into(),time:0.,value:0.,..Default::default()},
            NativeKey{parameter:"x".into(),time:2.,value:0.5,..Default::default()}];
         assert!((transform_at(&clip,1.).x-0.25).abs()<1e-6);
+    }
+    #[test]fn native_pivot_stays_fixed_during_nonuniform_rotation(){
+        let mut clip=basic_clip();clip.x=0.1;clip.y=-0.1;clip.scale=1.8;clip.scale_y=0.7;clip.rotation=63.;
+        clip.anchor_x=Some(0.2);clip.anchor_y=Some(0.8);clip.flip_x=true;
+        let aspect=16./9.;let t=anchored(&clip,transform_at(&clip,0.),aspect);
+        let (sin,cos)=t.rotation.to_radians().sin_cos();let sx=-0.3*1.8*(-1.);let sy=0.3*0.7;
+        assert!((t.x+cos*sx-sin*sy/aspect-(-0.2)).abs()<1e-9);
+        assert!((t.y+sin*sx*aspect+cos*sy-0.2).abs()<1e-9);
     }
     #[test]fn native_source_retiming_uses_interpolation(){
         let mut clip=basic_clip();

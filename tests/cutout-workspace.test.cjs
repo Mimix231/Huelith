@@ -27,7 +27,8 @@ test('mask workspace offers explicit selection tools and Process only', () => {
 test('non-destructive mask renders through the same compositing path for preview and export', () => {
   const render = read('src/editor/render.ts');
   assert.match(render,/globalCompositeOperation = 'destination-in'/);
-  assert.match(render,/maskImage \? maskedRaster\(image, maskImage\)/);
+  assert.match(render,/maskImage \? maskedRaster\(image, maskImage, activeMask\?\.editable\?\.removeSpill\)/);
+  assert.match(read('src/editor/cutout-matting.ts'),/ctx\.globalCompositeOperation='destination-in'/);
   const store = read('src/editor/store.ts');
   assert.match(store,/applyCutoutMask: \(layerId, data, width, height,editable\)/);
   assert.match(store,/toggleCutoutMask: layerId/);

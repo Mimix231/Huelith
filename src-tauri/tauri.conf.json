@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:desktop",
     "frontendDist": "../dist"
   },
   "app": {
@@ -33,7 +33,16 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": { "../public/video-library/": "video-library/", "resources/speech/ggml-base-q5_1.bin":"speech/ggml-base-q5_1.bin", "resources/speech/Release/whisper-cli.exe":"speech/whisper-cli.exe", "resources/speech/Release/whisper.dll":"speech/whisper.dll", "resources/speech/Release/ggml.dll":"speech/ggml.dll", "resources/speech/Release/ggml-base.dll":"speech/ggml-base.dll", "resources/speech/Release/ggml-cpu.dll":"speech/ggml-cpu.dll", "resources/speech/LICENSE-whisper.cpp.txt":"speech/LICENSE-whisper.cpp.txt", "resources/speech/LICENSE-whisper-model.txt":"speech/LICENSE-whisper-model.txt" },
+    "resources": {
+      "../public/video-library/": "video-library/",
+      "../public/models/birefnet/config.json": "models/birefnet/config.json",
+      "../public/models/birefnet/preprocessor_config.json": "models/birefnet/preprocessor_config.json",
+      "resources/models/birefnet/model.onnx": "models/birefnet/onnx/model.onnx",
+      "resources/speech/ggml-base-q5_1.bin": "speech/ggml-base-q5_1.bin",
+      "resources/speech/Release/": "speech/engine/",
+      "resources/speech/LICENSE-whisper.cpp.txt": "speech/LICENSE-whisper.cpp.txt",
+      "resources/speech/LICENSE-whisper-model.txt": "speech/LICENSE-whisper-model.txt"
+    },
     "windows": {
       "wix": {
         "version": "0.3.0.0"

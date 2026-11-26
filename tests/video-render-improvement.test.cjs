@@ -125,13 +125,24 @@ test('source decoder uses optimized conversion without changing RGB32 stride/ori
 
 test('throughput reported as acknowledged raw frame data, never confused with encoded bitrate',()=>{
   let now=0;const events=[];
-  const tracker=createExportProgressTracker(value=>events.push(value),{now:()=>now,intervalMs:80,frameBytes:1920*1080*4});
+  const tracker=createExportProgressTracker(value=>events.push(value),{now:()=>now,intervalMs:80});
   tracker(0,100,{phase:'initializing'});
-  now=1000;tracker(30,100,{phase:'rendering',renderMs:10,encodeMs:20});
+  now=1000;tracker(30,100,{phase:'rendering',renderMs:10,encodeMs:20,rgbaBytes:1920*1080*4});
   assert.match(events.at(-1).message,/30\.0 fps/);
   assert.match(events.at(-1).message,/raw 248\.8 MB\/s/);
-  now=2000;tracker(60,100,{phase:'rendering',renderMs:10,encodeMs:20});
+  now=2000;tracker(60,100,{phase:'rendering',renderMs:10,encodeMs:20,rgbaBytes:1920*1080*4});
   assert.match(events.at(-1).message,/raw 248\.8 MB\/s/);
   now=2500;tracker(60,100,{phase:'verified'});
   assert.match(events.at(-1).message,/actual RGBA IPC /);
+});
+
+test('batched native progress reports finalized frame count and throughput without inventing pixel transfers',()=>{
+  let now=0,event;
+  const tracker=createExportProgressTracker(value=>{event=value;},{now:()=>now});
+  tracker(0,360,{phase:'initializing'});
+  now=500;tracker(120,360,{phase:'rendering',renderMs:3,encodeMs:.1,sourceBackend:'D3D11 surface export'});
+  now=2500;tracker(360,360,{phase:'verified',elapsedMs:2400});
+  assert.equal(event.fps,150);
+  assert.match(event.message,/360 frames in 2\.40 s · 150\.0 fps/);
+  assert.doesNotMatch(event.message,/RGBA IPC/);
 });

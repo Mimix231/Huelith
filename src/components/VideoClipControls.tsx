@@ -4,6 +4,7 @@ import {KEY_EASINGS,type ClipTransformKey,type TransformParameter,type VideoText
 import {MOTION_PRESETS,manualTransformAt,motionKeys} from '../editor/video/motion';
 import {isNativeMediaDesktop} from '../editor/video/native-media';
 import {invoke} from '@tauri-apps/api/core';
+import {ensureFontStyle,fontLoadError} from '../editor/fonts';
 import VideoKeyframeGraph from './VideoKeyframeGraph';
 type Props={clip:VideoClip;time:number;fps?:number;onChange:(patch:Partial<VideoClip>,preview?:boolean)=>void;onCommit:()=>void;onSeek?:(time:number)=>void;keyframesOnly?:boolean};
 const poseLimits={x:[-2,2],y:[-2,2],scale:[.05,8],scaleY:[.05,8],rotation:[-3600,3600],opacity:[0,1]} as const;
@@ -21,7 +22,11 @@ export function VideoMotionControls({clip,time,fps=30,onChange,onCommit,onSeek,k
     onChange({keyframes:key?[...rest,key]:rest});
   }
   return <><div className="hv-edit-label hv-divided">ANIMATION</div>
-    {!keyframesOnly&&<label className="hv-field">Motion preset<select value="" aria-label="Apply motion preset" onChange={e=>{onChange({keyframes:motionKeys(clip,e.target.value)});}}><option value="">Choose motion…</option>
+    {!keyframesOnly&&<label className="hv-field">Motion preset<select value="" aria-label="Apply motion preset" onChange={e=>{
+      const next=motionKeys(clip,e.target.value);
+      const parameters=new Set(next.map(key=>key.parameter));
+      if(next.length)onChange({keyframes:[...all.filter(key=>!parameters.has(key.parameter)),...next]});
+    }}><option value="">Choose motion…</option>
       {['In','Out','Loop'].map(group=><optgroup key={group} label={group}>{MOTION_PRESETS.filter(p=>p.group===group).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>)}</select></label>}
     <div className="hv-inline-actions"><button onClick={()=>{const values=manualTransformAt(clip,local);onChange({keyframes:[...all.filter(key=>Math.round(key.time*fps)!==Math.round(local*fps)),...parameters.map(parameter=>({parameter,time:local,value:values[parameter]}))]});}}>◇ Set transform key</button>
       {!!clip.keyframes?.length&&<button onClick={()=>onChange({keyframes:[]})}>Clear {clip.keyframes.length}</button>}</div>
@@ -56,11 +61,15 @@ export function VideoMotionControls({clip,time,fps=30,onChange,onCommit,onSeek,k
 export function VideoTextControls({clip,onChange,onCommit}:Props){
   const [fonts,setFonts]=useState(['Segoe UI','Arial','Georgia','Consolas','Bahnschrift','Verdana','Trebuchet MS']);
   useEffect(()=>{if(isNativeMediaDesktop())void invoke<string[]>('list_system_fonts').then(setFonts).catch(()=>{});},[]);
-  const s=clip.textStyle??{},patch=(value:Partial<VideoTextStyle>,preview=false)=>onChange({textStyle:{...s,...value}},preview);
+  const s=clip.textStyle??{};
+  useEffect(()=>{void ensureFontStyle(s.fontFamily??'Segoe UI',s.fontWeight??700,!!s.italic);},[s.fontFamily,s.fontWeight,s.italic]);
+  const patch=(value:Partial<VideoTextStyle>,preview=false)=>onChange({textStyle:{...s,...value}},preview);
   return <><div className="hv-edit-label hv-divided">TYPOGRAPHY</div>
     <label className="hv-field">Type-on reveal (seconds)<input type="number" min={0} max={30} step={.1}
       value={s.reveal??0} onChange={event=>patch({reveal:Math.min(30,Math.max(0,Number(event.target.value)))||undefined})}/></label>
     <label className="hv-field">Font<select value={s.fontFamily??'Segoe UI'} onChange={e=>patch({fontFamily:e.target.value})}>{fonts.map(f=><option key={f}>{f}</option>)}</select></label>
+    {fontLoadError(s.fontFamily??'Segoe UI',s.fontWeight??700,!!s.italic)&&
+      <small role="status">Selected font could not be loaded; check the installed family.</small>}
     <div className="hv-pair"><label className="hv-field">Size<input key={`${clip.id}-${s.fontSize}`} type="number" min={8} max={500} defaultValue={s.fontSize??54} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();}} onBlur={e=>patch({fontSize:Math.max(8,Math.min(500,+e.target.value||8))})}/></label>
       <label className="hv-field">Weight<select value={s.fontWeight??700} onChange={e=>patch({fontWeight:+e.target.value})}>{[300,400,500,600,700,800,900].map(n=><option key={n}>{n}</option>)}</select></label></div>
     <div className="hv-pair"><label className="hv-field">Alignment<select value={s.align??'center'} onChange={e=>patch({align:e.target.value as VideoTextStyle['align']})}>{['left','center','right'].map(n=><option key={n}>{n}</option>)}</select></label>

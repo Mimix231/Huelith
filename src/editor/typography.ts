@@ -1,4 +1,6 @@
 import type { VectorShape } from './types';
+import { fontCssFamily, fontEmojiCssFamily } from './fonts';
+import { hasEmoji, textGraphemes } from './emoji';
 
 /** Measure real font metrics rather than estimating widths from character count. */
 export function textMetrics(
@@ -15,11 +17,11 @@ export function textMetrics(
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
   const font = Math.max(4, fontSize);
-  if (ctx) ctx.font = `${fontStyle} ${fontWeight} ${font}px ${fontFamily}`;
+  if (ctx) ctx.font = `${fontStyle} ${fontWeight} ${font}px ${hasEmoji(text)?fontEmojiCssFamily(fontFamily):fontCssFamily(fontFamily)}`;
   const lines = transformText(text, transform as TextFormat['textTransform']).split('\n');
   const widths = lines.map(line => {
     const measured = ctx?.measureText(line).width ?? line.length * font * 0.62;
-    return measured + Math.max(0, line.length - 1) * letterSpacing;
+    return measured + Math.max(0, textGraphemes(line).length - 1) * letterSpacing;
   });
   return {
     width: Math.max(20, ...widths) + 8 + padding * 2,

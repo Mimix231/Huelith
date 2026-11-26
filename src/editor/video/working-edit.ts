@@ -1,4 +1,4 @@
-import {sourceBounds, sourceTimeAt} from './clip-timing';
+import {MAX_CLIP_SPEED,MIN_CLIP_SPEED,sourceBounds,sourceTimeAt} from './clip-timing';
 import {editableClips, linkedSelection, splitLinkedClips} from './timeline-edits';
 import {addMediaClip, defaultTimeline, durationOf, MAX_TIMELINE, type VideoAsset, type VideoClip, type VideoTimeline} from './timeline';
 import {mapAnimation} from './clip-animation';
@@ -107,7 +107,8 @@ export function pasteAttributes(timeline:VideoTimeline,source:VideoClip,ids:stri
         if(group==='effects')next.effects=source.effects?.map(effect=>({...effect,id:crypto.randomUUID(),
           keyframes:copyKeys(effect.keyframes),mask:rebaseMask(effect.mask,0,stretch)}));
         if(group==='grade')next.grade=gradeFromOffset(source.grade,0,stretch);
-        if(group==='framing')Object.assign(next,{crop:source.crop,mask:rebaseMask(source.mask,0,stretch),chromaKey:source.chromaKey,fit:source.fit,flipX:source.flipX,flipY:source.flipY});
+        if(group==='framing')Object.assign(next,{crop:source.crop,mask:rebaseMask(source.mask,0,stretch),chromaKey:source.chromaKey,
+          fit:source.fit,autoAspectFill:undefined,flipX:source.flipX,flipY:source.flipY});
         if(group==='motion')Object.assign(next,{x:source.x,y:source.y,scale:source.scale,scaleY:source.scaleY,rotation:source.rotation,
           opacity:source.opacity,animation:mapAnimation(source.animation,0,stretch),keyframes:copyKeys(source.keyframes)});
       }
@@ -124,10 +125,10 @@ export function replacementPatch(clip:VideoClip,asset:VideoAsset):{patch:Partial
   const backwards=sourceTimeAt(clip,clip.duration)<sourceTimeAt(clip,0);
   const duration=Math.min(asset.duration,Math.max(EPSILON,hi-lo));
   const rate=duration/clip.duration;
-  if(rate<.0625||rate>16)throw Error('This source cannot cover the cut at a supported speed.');
+  if(rate<MIN_CLIP_SPEED||rate>MAX_CLIP_SPEED)throw Error('This source cannot cover the cut at a supported speed.');
   const sourceIn=backwards?duration:0;
   return {rate,patch:{...patch,sourceIn,sourceMap:[{time:0,source:sourceIn},{time:clip.duration,source:backwards?0:duration}],
-    speedCurve:undefined,holdFrame:undefined}};
+    speedCurve:undefined,holdFrame:undefined,maintainPitch:clip.maintainPitch??!clip.sourceMap}};
 }
 
 export function fitSoundtrack(clip:VideoClip,asset:VideoAsset,span:TimeSpan,beats:readonly number[],fps:number):VideoClip[]{

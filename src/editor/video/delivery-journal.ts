@@ -1,7 +1,8 @@
 import type {DeliveryPlan} from './delivery';
-import type {NativeExportReport} from './native-media';
+import type {NativeExportReport,SavedMp4} from './native-media';
 
-type ExportState={id:string;cursor:number;status:'queued'|'running'|'failed'|'cancelled';message:string;report?:NativeExportReport};
+type ExportState={id:string;cursor:number;status:'queued'|'running'|'failed'|'cancelled'|'needs-verification';message:string;
+  report?:NativeExportReport;saved?:SavedMp4};
 type SavedDelivery={id:string;projectId:string;name:string;plan:DeliveryPlan;created:number};
 const DATABASE='huelith-video-delivery-journal-v1';
 

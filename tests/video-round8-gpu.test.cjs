@@ -147,7 +147,8 @@ test('Round 8 TypeScript/TSX parses and exposes GPU presentation without IPC rea
   const ui=read('src/components/VideoPreviewCanvas.tsx');
   assert.match(ui,/gpuFrameGraph\(plan,request.seconds\)/);
   assert.match(ui,/prepareGpuScene\(/);
-  assert.match(ui,/gpuScene\.current!\.render\(frame\)/);
+  assert.match(ui,/renderer\.render\(frame\)/);
+  assert.match(ui,/renderer\.renderFallbackFrame\(frame\)/);
   assert.match(ui,/className="hv-preview-canvas hv-preview-gpu"/);
   assert.doesNotMatch(ui,/invoke\(['"]media_render_gpu_scene/);
 });

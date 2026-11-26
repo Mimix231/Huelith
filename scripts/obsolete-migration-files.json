@@ -1,6 +1,7 @@
 {
-  "description": "Video Editor native export overlay; retire the previous floating export status popup along with old WebView rendering modules.",
-  "obsolete": [
+  "description": "Completed migrations are historical records. Startup never deletes authored source files.",
+  "obsolete": [],
+  "retired": [
     "src/editor/video/native-frame-decoder.ts",
     "src/editor/video/native-frame-parity.ts",
     "src-tauri/src/media/native_frames.rs",

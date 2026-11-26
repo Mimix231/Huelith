@@ -1,19 +1,21 @@
 import {invoke} from '@tauri-apps/api/core';
 import {captionCues,serializeCaptions,type CaptionCue} from './captions';
-import {durationOf,isVideoTimeline,type VideoRange,type VideoScene,type VideoTimeline} from './timeline';
+import {durationOf,isVideoTimeline,type AudioStem,type VideoRange,type VideoScene,type VideoTimeline} from './timeline';
 import {exportEditedVideo,timelineAudioSources,type VideoDeliveryFormat} from './export-timeline';
 import {recordingCredits} from './audio-catalogue';
 import {createExportProgressTracker} from './export-progress';
 import {rememberExport} from './working-storage';
-import type {NativeExportReport} from './native-media';
+import {verifySavedMp4,type Mp4Published,type NativeExportReport,type SavedMp4} from './native-media';
+import {countExportFrames} from './export-ranges';
+import {isMp4VideoCodec,isMp4EncoderInput,type Mp4VideoCodec,type Mp4EncoderInput} from './encoding-options';
 
-export type DeliveryExtras={captions:boolean;chapters:boolean;credits:boolean;stems:boolean};
+export type DeliveryExtras={captions:boolean;chapters:boolean;credits:boolean;stems:boolean;stemGrouping?:'roles'};
 export type VideoExportSettings={
   width:number;height:number;fps:number;bitrate:number;outputPath:string;format:VideoDeliveryFormat;transparent:boolean;
-  includeAudio?:boolean;range?:VideoRange;sequenceId?:string;prefix?:string;package?:DeliveryExtras;directory?:string;
+  codec?:Mp4VideoCodec;encoderInput?:Mp4EncoderInput;includeAudio?:boolean;range?:VideoRange;sequenceId?:string;prefix?:string;package?:DeliveryExtras;directory?:string;resumePng?:boolean;
 };
 export type ExportRequest={request:VideoExportSettings;source:VideoTimeline;width:number;name:string};
-type DeliveryStep={index:number;path:string;kind:'main'|'captions'|'chapters'|'credits'|'stem';trackId?:string};
+type DeliveryStep={index:number;path:string;kind:'main'|'captions'|'chapters'|'credits'|'stem';trackId?:string;trackIds?:string[]};
 export type DeliveryPlan={requests:ExportRequest[];steps:DeliveryStep[]};
 
 const clock=(time:number)=>{
@@ -25,8 +27,8 @@ const join=(folder:string,file:string)=>folder.replace(/[\\/]+$/,'')+(folder.inc
 
 export function rememberMp4Preset(settings:VideoExportSettings){
   if(settings.format==='mp4')try{
-    const {width,height,fps,bitrate}=settings;
-    localStorage.setItem('huelith-last-mp4-preset',JSON.stringify({width,height,fps,bitrate}));
+    const {width,height,fps,bitrate,codec}=settings;
+    localStorage.setItem('huelith-last-mp4-preset',JSON.stringify({width,height,fps,bitrate,codec:codec??'h264'}));
   }catch{/* Export can finish with preferences storage unavailable. */}
 }
 
@@ -40,8 +42,16 @@ export function planDelivery(requests:ExportRequest[]):DeliveryPlan{
       if(request.package[kind])steps.push({index,path:base+suffix,kind});
     if(request.package.stems){
       const audible=new Set(timelineAudioSources(source,request.range).map(item=>item.trackId));
-      for(const [trackIndex,track] of source.tracks.entries())if(audible.has(track.id)){
-        steps.push({index,path:base+'-stem-'+(trackIndex+1)+'-'+clean(track.name)+'.wav',kind:'stem',trackId:track.id});
+      if(request.package.stemGrouping==='roles'){
+        const groups:Record<AudioStem,string[]>={dialogue:[],game:[],music:[]};
+        for(const track of source.tracks)if(audible.has(track.id))groups[track.audioStem??(track.purpose==='dialogue'?'dialogue':'game')].push(track.id);
+        for(const [role,trackIds] of Object.entries(groups))if(trackIds.length){
+          steps.push({index,path:base+'-'+role+'.wav',kind:'stem',trackIds});
+        }
+      }else{
+        for(const [trackIndex,track] of source.tracks.entries())if(audible.has(track.id)){
+          steps.push({index,path:base+'-stem-'+(trackIndex+1)+'-'+clean(track.name)+'.wav',kind:'stem',trackId:track.id});
+        }
       }
     }
   }
@@ -53,7 +63,9 @@ export function validDeliveryPlan(value:unknown):value is DeliveryPlan{
   if(!plan||!Array.isArray(plan.requests)||!plan.requests.length||plan.requests.length>64||
     !plan.requests.every(item=>item&&typeof item.name==='string'&&Number.isFinite(item.width)&&isVideoTimeline(item.source)
       &&item.request&&['mp4','webm','wav','png'].includes(item.request.format)&&typeof item.request.outputPath==='string'
-      &&[item.request.width,item.request.height,item.request.fps,item.request.bitrate].every(Number.isFinite)))return false;
+      &&[item.request.width,item.request.height,item.request.fps,item.request.bitrate].every(Number.isFinite)
+      &&(item.request.codec===undefined||isMp4VideoCodec(item.request.codec))
+      &&(item.request.encoderInput===undefined||isMp4EncoderInput(item.request.encoderInput))))return false;
   if(!Array.isArray(plan.steps))return false;
   return JSON.stringify(planDelivery(plan.requests).steps)===JSON.stringify(plan.steps);
 }
@@ -83,7 +95,7 @@ function creditsFor(source:VideoTimeline,range?:VideoRange){
 }
 
 export async function runDeliveryStep(plan:DeliveryPlan,cursor:number,signal:AbortSignal,
-  progress:(message:string,fraction?:number,previewDataUrl?:string)=>void){
+  progress:(message:string,fraction?:number,previewDataUrl?:string)=>void,saved?:SavedMp4,onPublished?:Mp4Published){
   signal.throwIfAborted();
   const step=plan.steps[cursor],{request,source,width,name}=plan.requests[step.index];
   const range=request.range??{start:0,end:durationOf(source)};
@@ -93,10 +105,17 @@ export async function runDeliveryStep(plan:DeliveryPlan,cursor:number,signal:Abo
   if(step.kind==='main'||step.kind==='stem'){
     const format=step.kind==='stem'?'wav':request.format;
     const tracker=createExportProgressTracker(({message,fraction,previewDataUrl})=>report(
-      (step.kind==='stem'?'Audio stem · ':format==='wav'?'Audio mix · ':format==='png'?'PNG sequence · ':'')+message,fraction,previewDataUrl),
-      {frameBytes:format==='mp4'||format==='webm'?request.width*request.height*4:undefined});
+      (step.kind==='stem'?'Audio stem · ':format==='wav'?'Audio mix · ':format==='png'?'PNG sequence · ':'')+message,fraction,previewDataUrl));
+    if(saved&&step.kind==='main'&&format==='mp4'){
+      const frameCount=countExportFrames(range.start,range.end,request.fps);
+      tracker(frameCount,frameCount,{phase:'verifying'});
+      await verifySavedMp4({...request,frameCount,codec:request.codec??'h264'},saved);
+      tracker(frameCount,frameCount,{phase:'verified'});
+      return saved.report;
+    }
     const result=await exportEditedVideo({...request,timeline:source,referenceWidth:width,signal,format,outputPath:step.path,
-      audioTrackId:step.trackId,includeAudio:request.includeAudio,resumePng:format==='png',onProgress:tracker});
+      audioTrackId:step.trackId,audioTrackIds:step.trackIds,includeAudio:step.kind==='stem'?true:request.includeAudio,
+      resumePng:request.resumePng,onProgress:tracker,onPublished});
     return step.kind==='main'?result:undefined;
   }
   report('Writing '+step.kind);
@@ -110,5 +129,7 @@ export async function runDeliveryStep(plan:DeliveryPlan,cursor:number,signal:Abo
 export function finishDeliveryRequest(plan:DeliveryPlan,index:number,report:NativeExportReport){
   const {request,name,source}=plan.requests[index];
   rememberMp4Preset(request);
-  rememberExport(report,name,request.format,creditsFor(source,request.range),request.directory);
+  const duration=request.range?.end!==undefined&&request.range?.start!==undefined
+    ?request.range.end-request.range.start:durationOf(source);
+  rememberExport(report,name,request.format,creditsFor(source,request.range),request.directory,request,duration);
 }

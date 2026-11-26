@@ -4,6 +4,7 @@ import {clipKeyLanes,type ClipKeyLane} from '../editor/video/clip-key-lanes';
 import {keyFrame} from '../editor/video/parameter-keys';
 import {KEY_EASINGS,type KeyEasing} from '../editor/video/key-easing';
 import type {VideoClip} from '../editor/video/timeline';
+import {copySelectedKeys,pasteSelectedKeys,hasCopiedKeys} from '../editor/video/keyframe-clipboard';
 
 type Selected={lane:string;index:number};
 type Drag={id:number;x:number;delta:number;original:VideoClip;lanes:ClipKeyLane[];selected:Selected[]};
@@ -13,6 +14,7 @@ type Props={clip:VideoClip;fps:number;zoom:number;width:number;head:number;visib
 
 export default function VideoKeyframeLanes({clip,fps,zoom,width,head,visibleStart,visibleEnd,locked,onChange,onSeek,onCommit,onCancel}:Props){
   const [selection,setSelection]=useState<Selected[]>([]);
+  const [message,setMessage]=useState('');
   const drag=useRef<Drag|undefined>(undefined);
   const lanes=useMemo(()=>clipKeyLanes(clip),[clip]);
   const end=Math.floor((clip.duration+1e-7)*fps);
@@ -72,6 +74,9 @@ export default function VideoKeyframeLanes({clip,fps,zoom,width,head,visibleStar
   }
 
   function keyDown(event:KeyboardEvent<HTMLElement>){
+    if((event.ctrlKey||event.metaKey)&&['c','v'].includes(event.key.toLowerCase())&&!(event.target instanceof HTMLInputElement)&&!(event.target instanceof HTMLSelectElement)){
+      event.preventDefault();event.stopPropagation();if(event.key.toLowerCase()==='c')copy();else paste();return;
+    }
     if(locked||!selection.length||!(event.target instanceof HTMLButtonElement)||!['ArrowLeft','ArrowRight','Delete','Backspace'].includes(event.key))return;
     event.preventDefault();event.stopPropagation();
     if(event.key.startsWith('Arrow')){
@@ -85,6 +90,10 @@ export default function VideoKeyframeLanes({clip,fps,zoom,width,head,visibleStar
     }
   }
 
+  function copy(){const count=copySelectedKeys(clip,selection);setMessage(count?`Copied ${count} keyframe${count===1?'':'s'}.`:'Select keyframes to copy.');}
+  function paste(){if(locked)return;try{const patch=pasteSelectedKeys(clip,head-clip.start,fps);onChange(patch);setSelection([]);setMessage('Pasted animation at the playhead.');}
+    catch(error){setMessage(error instanceof Error?error.message:String(error));}}
+
   function setEasing(easing:KeyEasing){
     let patch:Partial<VideoClip>={};
     for(const lane of lanes)if(selection.some(key=>key.lane===lane.id))
@@ -93,9 +102,12 @@ export default function VideoKeyframeLanes({clip,fps,zoom,width,head,visibleStar
     onChange(patch);
   }
 
-  if(!lanes.length)return <div className="hv-keyframe-hint">Add a diamond keyframe in the Inspector to edit it here.</div>;
-  return <section className="hv-keyframe-lanes" aria-label="Selected clip keyframes" onKeyDown={keyDown}
+  return <section className="hv-keyframe-lanes" tabIndex={0} aria-label="Selected clip keyframes" onKeyDown={keyDown}
     style={{'--hv-key-hit':Math.max(8,Math.min(18,zoom/fps))+'px'} as CSSProperties}>
+    <div className="hv-inline-actions"><button type="button" disabled={!selection.length} onClick={copy} data-hint="Ctrl+C">Copy keys</button>
+      <button type="button" disabled={locked||!hasCopiedKeys()} onClick={paste} data-hint="Ctrl+V">Paste keys at playhead</button>
+      {message&&<span role="status">{message}</span>}</div>
+    {!lanes.length&&<div className="hv-keyframe-hint">Add a diamond in the Inspector, or paste copied transform keys here.</div>}
     {easings.size>0&&<div className="hv-keyframe-easing">
       <label>Easing <select disabled={locked} aria-label="Selected keyframe easing"
         value={easings.size===1?[...easings][0]:''} onChange={event=>setEasing(event.target.value as KeyEasing)}>

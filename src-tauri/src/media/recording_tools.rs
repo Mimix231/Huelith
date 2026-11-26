@@ -166,6 +166,33 @@ pub async fn video_find_cached_proxies(app:tauri::AppHandle, paths:Vec<String>)-
         .await.map_err(|e|e.to_string())
 }
 
+#[tauri::command]
+pub async fn video_remove_cached_proxy(app:tauri::AppHandle,input:String)->Result<bool,String>{
+    let root=app.path().app_cache_dir().map_err(|error|error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let proxy=proxy_path(Path::new(&input),&root)?;
+        let cache=root.join("video-proxies");
+        if !proxy.exists(){return Ok(false);}
+        let canonical_cache=cache.canonicalize().map_err(|error|error.to_string())?;
+        let canonical_proxy=proxy.canonicalize().map_err(|error|error.to_string())?;
+        if canonical_proxy.parent()!=Some(&canonical_cache)||canonical_proxy==Path::new(&input).canonicalize().map_err(|error|error.to_string())?{
+            return Err("Proxy does not belong to this cache".into());
+        }
+        for attempt in 0..=10 {
+            match fs::remove_file(&proxy) {
+                Ok(()) => return Ok(true),
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound => return Ok(false),
+                // The preview now switches sources, but WebView2 may release
+                // its read handle on a later tick.
+                Err(error) if attempt<10 && matches!(error.raw_os_error(),Some(32|33)) =>
+                    std::thread::sleep(std::time::Duration::from_millis(75)),
+                Err(error) => return Err(format!("Could not remove the cached preview: {error}")),
+            }
+        }
+        unreachable!("last removal attempt returns")
+    }).await.map_err(|error|error.to_string())?
+}
+
 fn prepare_cached_proxy(input:&Path,root:&Path,fps:u32,cache_limit_mb:u32,cancelled:Option<&AtomicBool>)
     ->Result<Vec<RecordingOutput>,String>{
     let path=proxy_path(input,root)?;
@@ -389,12 +416,12 @@ fn prepare(input: &Path, root: &Path, mode: &str, fps: u32, pitch:Option<PitchTi
                 ||pitch.rates.is_empty()||pitch.rates.len()>128||pitch.rates[0].time!=0.
                 ||pitch.rates.windows(2).any(|pair|pair[0].time>=pair[1].time)
                 ||pitch.rates.iter().any(|key|!key.time.is_finite()||key.time<0.||key.time>=pitch.end-pitch.start
-                    ||!key.rate.is_finite()||!(0.0624..=16.01).contains(&key.rate)){
+                    ||!key.rate.is_finite()||!(0.0624..=100.01).contains(&key.rate)){
                 return Err("Invalid forward speed map for pitch preservation.".into());
             }
             let output=job.output("pitch-preserved.m4a");
-            let first=pitch.rates[0].rate;
-            let commands=pitch.rates.iter().skip(1).map(|key|format!("{:.8} rubberband tempo {:.8}",key.time,key.rate)).collect::<Vec<_>>().join(";");
+            let first=pitch.rates[0].rate.min(100.);
+            let commands=pitch.rates.iter().skip(1).map(|key|format!("{:.8} rubberband tempo {:.8}",key.time,key.rate.min(100.))).collect::<Vec<_>>().join(";");
             let automation=if commands.is_empty(){String::new()}else{format!("asendcmd=c='{commands}',")};
             let filter=format!("aresample=async=1:first_pts=0,atrim=start={}:end={},asetpts=PTS-STARTPTS,{automation}rubberband=tempo={first}:pitch=1,apad,atrim=duration={}",
                 pitch.start,pitch.end,pitch.duration);

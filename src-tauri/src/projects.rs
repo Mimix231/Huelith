@@ -69,7 +69,7 @@ fn write_atomic(path:&Path,contents:&str)->Result<(),String>{
         return Err("Save a new .huelith project; legacy files remain available for import".into());
     }
     let mut value:serde_json::Value=serde_json::from_str(contents).map_err(|e|format!("Project JSON is invalid: {e}"))?;
-    if value["version"]!=1||!matches!(value["format"].as_str(),Some("huelith"|"spectrum"|"huelith-video")){
+    if value["version"]!=1||!matches!(value["format"].as_str(),Some("huelith"|"spectrum"|"huelith-video"|"huelith-music")){
         return Err("Unsupported project format/version; the existing file was retained".into());
     }
     let parent=path.parent().ok_or("Project directory is missing")?.canonicalize().map_err(|e|e.to_string())?;
@@ -118,13 +118,14 @@ fn collect_video_project(parent: &Path, contents: &str) -> Result<String, String
     let media = staging.join("media");
     let mut copies: HashMap<PathBuf, String> = HashMap::new();
     let mut files = Vec::new();
+    let mut manifest=Vec::new();
     let result = (|| {
         fs::create_dir(&media).map_err(|e| e.to_string())?;
         for asset in video_assets(&mut project).ok_or("Project media library is missing")? {
             let path=Path::new(asset["path"].as_str().ok_or("Media path is missing")?);
             let source=path.canonicalize().map_err(|e|format!("Could not find {}: {e}",path.display()))?;
             let metadata=source.metadata().map_err(|e|e.to_string())?;
-            if !metadata.is_file() || metadata.len()==0 || metadata.len()>16*1024*1024*1024 {
+            if !metadata.is_file() || metadata.len()==0 {
                 return Err(format!("Cannot collect {}",source.display()));
             }
             let relative=if let Some(relative)=copies.get(&source) { relative.clone() } else {
@@ -134,18 +135,28 @@ fn collect_video_project(parent: &Path, contents: &str) -> Result<String, String
                 let destination=staging.join(&relative);
                 files.push(destination.clone());
                 let length=fs::copy(&source,&destination).map_err(|e|format!("Could not copy {}: {e}",source.display()))?;
-                if length!=metadata.len() { return Err(format!("{} changed during collection",source.display())); }
+                let after=source.metadata().map_err(|e|e.to_string())?;
+                if length!=metadata.len()||after.len()!=metadata.len()||after.modified().ok()!=metadata.modified().ok() {
+                    return Err(format!("{} changed during collection",source.display()));
+                }
                 copies.insert(source,relative.clone());
                 relative
             };
+            manifest.push(serde_json::json!({"id":asset["id"],"name":asset["name"],"path":relative,"bytes":metadata.len()}));
             asset["path"]=Value::String(relative.clone());
             asset["portablePath"]=Value::String(relative);
-            if let Some(object)=asset.as_object_mut(){object.remove("libraryId");}
+            if let Some(object)=asset.as_object_mut(){object.remove("libraryId");object.remove("recordingPath");}
         }
         let project_file=staging.join("Project.huelith");
         let json=serde_json::to_string_pretty(&project).map_err(|e|e.to_string())?;
         files.push(project_file.clone());
         write_atomic(&project_file,&json)?;
+        let manifest_path=staging.join("Media manifest.json");
+        let contents=serde_json::to_vec_pretty(&serde_json::json!({"version":1,"project":"Project.huelith","assets":manifest})).map_err(|e|e.to_string())?;
+        files.push(manifest_path.clone());
+        let mut manifest_file=fs::OpenOptions::new().write(true).create_new(true).open(manifest_path).map_err(|e|e.to_string())?;
+        manifest_file.write_all(&contents).and_then(|()|manifest_file.sync_all()).map_err(|e|e.to_string())?;
+        drop(manifest_file);
         fs::rename(&staging,&final_path).map_err(|e|format!("Could not publish the collected project: {e}"))?;
         Ok(final_path.join("Project.huelith").to_string_lossy().into_owned())
     })();
@@ -189,6 +200,10 @@ pub async fn video_collect_project(directory: String, contents: String) -> Resul
         assert!(!fs::read_to_string(&opened).unwrap().contains("source.wav"));
         fs::remove_file(collected).unwrap();
         fs::remove_file(opened).unwrap();
+        let manifest=moved.join("Media manifest.json");
+        let manifest_data:Value=serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(manifest_data["assets"][0]["bytes"],15);
+        fs::remove_file(manifest).unwrap();
         fs::remove_dir(moved.join("media")).unwrap();
         fs::remove_dir(moved).unwrap();
         fs::remove_file(original).unwrap();
@@ -201,6 +216,21 @@ pub async fn video_collect_project(directory: String, contents: String) -> Resul
         let next=r#"{"format":"huelith","version":1,"name":"edited"}"#;write_atomic(&path,next).unwrap();assert_eq!(std::fs::read_to_string(&path).unwrap(),next);
         assert!(write_atomic(&dir.join("legacy.spectrum"),next).is_err());
         std::fs::remove_file(&path).unwrap();std::fs::remove_dir(&dir).unwrap();
+    }
+    #[test]fn music_project_saves_atomically_and_reopens_without_format_rejection(){
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("huelith-music-save-{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("composition.huelith");
+        let first=r#"{"format":"huelith-music","version":1,"name":"Melody","bpm":120,"tracks":[]}"#;
+        let edited=r#"{"format":"huelith-music","version":1,"name":"Melody","bpm":145,"tracks":[]}"#;
+        write_atomic(&path,first).unwrap();
+        assert_eq!(read_validated(&path).unwrap(),first);
+        write_atomic(&path,edited).unwrap();
+        assert_eq!(read_validated(&path).unwrap(),edited);
+        assert!(write_atomic(&path,r#"{"format":"huelith-music","version":2}"#).is_err());
+        assert_eq!(read_validated(&path).unwrap(),edited);
+        fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();
     }
     #[test]fn saved_workspace_project_is_immediately_readable_through_its_drive_alias(){
         let folder=Path::new(env!("CARGO_MANIFEST_DIR")).join("../output/stage-dg");std::fs::create_dir_all(&folder).unwrap();

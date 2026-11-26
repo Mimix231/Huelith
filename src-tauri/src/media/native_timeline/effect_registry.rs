@@ -5,6 +5,6 @@
 pub const IMPLEMENTED: &[&str] = &[
     "brightness", "contrast", "saturation", "saturate", "grayscale", "invert",
     "sepia", "exposure", "gamma", "video-filter", "outline",
-    "pixelate", "boxblur", "posterize", "solarize",
+    "pixelate", "boxblur", "posterize", "solarize", "sig_0", "vignette",
 ];
 pub fn supports(kind: &str) -> bool { IMPLEMENTED.contains(&kind) }

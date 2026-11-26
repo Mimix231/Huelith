@@ -6,7 +6,7 @@ import {createSurface} from '../canvas-surface';
 import type {VideoAsset,VideoClip,VideoTimeline,TrackKind} from './timeline';
 import {opacityAt} from './timeline';
 import {createVideoRenderContract,visibleVideoOperations,type VideoRenderContract} from './preview-render-contract';
-import {clipCrop,fittedSize,maskCoverage} from './clip-layout';
+import {fittedSize,footageCanvasLayout,maskCoverage,maskOnFootage} from './clip-layout';
 import {sourceTimeAt,playbackRateAt} from './clip-timing';
 import {transformAt} from './motion';
 import {processVideoEffects} from './process-effects';
@@ -15,17 +15,19 @@ import {drawVideoText} from './text-renderer';
 import {keyRgba} from './chroma-key';
 import {authoredTransitions,type TransitionSpan} from './transition-placement';
 import {renderVideoTransition} from './render-transition';
-import {matteAt,motionAt} from './smart-footage';
-import {canReuseStaticProcessedClip,type ProcessedLayerCache} from './export-static-scene';
+import {matteAt} from './smart-footage';
+import {canReuseStaticProcessedClip,staticProcessedClipKey,type ProcessedLayerCache} from './export-static-scene';
 import type {PreviewMediaSources} from './preview-media-sources';
 
 export type PreviewSourceReader=Pick<PreviewMediaSources,'frame'|'pauseUnused'> &
-  Partial<Pick<PreviewMediaSources,'prepareUpcoming'>>;
+  Partial<Pick<PreviewMediaSources,'prepareUpcoming'|'frameDirect'>>;
 const MAX_SCENE_DEPTH=6;
 const empty=(width:number,height:number)=>{const canvas=createSurface();canvas.width=width;canvas.height=height;return canvas;};
 const clamp=(value:number,lo:number,hi:number)=>Math.max(lo,Math.min(hi,value));
 type RenderState={contract:VideoRenderContract;sources:PreviewSourceReader;playing:boolean;signal?:AbortSignal;
-  activeSources:Set<string>;assets:Map<string,VideoAsset>;processed?:ProcessedLayerCache};
+  activeSources:Set<string>;assets:Map<string,VideoAsset>;processed?:ProcessedLayerCache;
+  /** Optional retained root-only drawing buffer. Never reused for clip layers. */
+  target?:HTMLCanvasElement};
 
 /** Source raster only: temporal effects request this history, before any
  * spatial effect is applied. Every sample is rendered into its own canvas so
@@ -55,32 +57,20 @@ async function sourceLayer(clip:VideoClip,asset:VideoAsset|undefined,localTime:n
     state.activeSources.add(identity);
     const image=await state.sources.frame(asset,t,state.playing&&rate>0,state.signal,rate,identity);
     state.signal?.throwIfAborted();
-    const crop=clipCrop(asset,clip),sx=crop.x*image.width,sy=crop.y*image.height;
+    const layout=footageCanvasLayout(clip,asset,t,width,height,image.width,image.height);
+    const {crop}=layout,sx=crop.x*image.width,sy=crop.y*image.height;
     const sw=Math.max(1,crop.width*image.width),sh=Math.max(1,crop.height*image.height);
-    const size=fittedSize(sw,sh,width,height,clip.fit);
-    ctx.save();
-    if(clip.smart?.stabilization?.points.length){
-      const fix=motionAt(clip.smart.stabilization.points,t);
-      const zoom=clip.smart.stabilization.zoom;
-      ctx.translate(width/2,height/2);ctx.scale(zoom,zoom);
-      ctx.translate((fix.x)*width,(fix.y)*height);ctx.translate(-width/2,-height/2);
+    ctx.drawImage(image,sx,sy,sw,sh,layout.x,layout.y,layout.width,layout.height);
+    if(layout.smart?.matte){
+      const mask=matteAt(layout.smart.matte,t);
+      ctx.globalCompositeOperation='destination-in';
+      ctx.drawImage(mask,crop.x*mask.width,crop.y*mask.height,crop.width*mask.width,crop.height*mask.height,
+        layout.x,layout.y,layout.width,layout.height);
+      ctx.globalCompositeOperation='source-over';
     }
-    if(clip.smart?.reframe&&clip.smart.track?.points.length){
-      const subject=motionAt(clip.smart.track.points,t);
-      const box=clip.smart.track.box;
-      ctx.translate((.5-(box.x+box.width/2+subject.x-.5))*width,
-        (.5-(box.y+box.height/2+subject.y-.5))*height);
-    }
-    ctx.drawImage(image,sx,sy,sw,sh,(width-size.width)/2,(height-size.height)/2,size.width,size.height);
-    ctx.restore();
   }
   if(clip.chromaKey){
     const pixels=ctx.getImageData(0,0,width,height);keyRgba(pixels.data,clip.chromaKey);ctx.putImageData(pixels,0,0);
-  }
-  if(clip.smart?.matte){
-    const mask=matteAt(clip.smart.matte,Math.max(0,sourceTimeAt(clip,localTime)));
-    ctx.globalCompositeOperation='destination-in';ctx.drawImage(mask,0,0,width,height);
-    ctx.globalCompositeOperation='source-over';
   }
   return canvas;
 }
@@ -89,8 +79,7 @@ async function processedClip(clip:VideoClip,asset:VideoAsset|undefined,localTime
   state:RenderState,trackKind:TrackKind,identity:string):Promise<HTMLCanvasElement>{
   const {width,height,fps,designWidth}=state.contract;
   const staticLayer=state.processed&&canReuseStaticProcessedClip(state.contract.timeline,clip);
-  const cacheKey=staticLayer?JSON.stringify([identity,width,height,designWidth??width,clip,
-    asset&&[asset.id,asset.path,asset.libraryId,asset.revision,asset.crop]]):'';
+  const cacheKey=staticLayer?staticProcessedClipKey(clip,asset,width,height,designWidth??width,trackKind):'';
   if(staticLayer){const reused=state.processed!.get(cacheKey);if(reused)return reused;}
   const source=await sourceLayer(clip,asset,localTime,state,trackKind,identity);
   state.signal?.throwIfAborted();
@@ -106,14 +95,16 @@ async function processedClip(clip:VideoClip,asset:VideoAsset|undefined,localTime
     const frame=await sourceLayer(clip,asset,previous,{...state,playing:false},trackKind,`${identity}:history`);
     state.signal?.throwIfAborted();return frame;
   };
-  let output=(clip.effects?.length||clip.grade)
-    ?await processVideoEffects(source,clip.effects??[],{timestamp:localTime,sourceTime,
-      frameIndex:Math.floor(sourceTime*fps),fps,referenceWidth:designWidth??width,
-      signal:state.signal,grade:clip.grade,timing:clip,historyKey:identity,previousFrame:history})
-    :source;
+  const context={timestamp:localTime,sourceTime,frameIndex:Math.floor(sourceTime*fps),fps,referenceWidth:designWidth??width,
+    signal:state.signal,grade:clip.grade,timing:clip,historyKey:identity,previousFrame:history};
+  let output=source;
+  if(clip.effects?.some(effect=>effect.enabled)||clip.grade){
+    const workerFrame=await state.processed?.process(source,clip.effects,context,clip.grade,identity);
+    output=workerFrame??await processVideoEffects(source,clip.effects??[],context);
+  }
   state.signal?.throwIfAborted();
   if(clip.mask){
-    const matte=maskCoverage(clip.mask,localTime,width,height);
+    const matte=maskCoverage(maskOnFootage(clip.mask,clip,asset,localTime,sourceTime,width,height),localTime,width,height);
     const masked=empty(width,height),ctx=masked.getContext('2d')!;
     ctx.drawImage(output,0,0);
     ctx.globalCompositeOperation=clip.mask.invert?'destination-out':'destination-in';
@@ -125,7 +116,7 @@ async function processedClip(clip:VideoClip,asset:VideoAsset|undefined,localTime
 
 function paintClip(ctx:CanvasRenderingContext2D,clip:VideoClip,layer:HTMLCanvasElement,
   localTime:number,contract:VideoRenderContract,alpha:number){
-  const {width,height}=contract,transform=transformAt(clip,localTime);
+  const {width,height}=contract,transform=transformAt(clip,localTime,width/height);
   ctx.save();ctx.globalAlpha=alpha;ctx.globalCompositeOperation=clip.blendMode??'source-over';
   ctx.translate(width*(.5+transform.x),height*(.5+transform.y));
   ctx.rotate(transform.rotation*Math.PI/180);
@@ -133,21 +124,37 @@ function paintClip(ctx:CanvasRenderingContext2D,clip:VideoClip,layer:HTMLCanvasE
   ctx.drawImage(layer,-width/2,-height/2);ctx.restore();
 }
 
-/** Round 7: pixel-identical fast path for native-sized, untransformed footage.
- * Source decoding has already produced the exact output-size pixels, so
- * sourceLayer() + paintClip() would only copy that same RGBA image twice.
- * For scaling, cropping, effects, transforms or alpha we deliberately retain
- * the reference two-stage compositor: eliminating either resampling stage
- * can visibly alter filtered pixels. */
+/** Canvas2D direct decoded-source fast path for ordinary opaque footage.
+ * A scaled video has already paid for decoding. Drawing it into a full-size
+ * intermediate source canvas AND a clip canvas does not add information.
+ * Crops, smart reframing, masks, transitions, grade, effects and transforms
+ * still go through the original reference compositor. */
 export function canDirectCompositeClip(clip:VideoClip,asset:VideoAsset|undefined,kind:TrackKind,
   width:number,height:number,alpha:number):boolean{
-  return (asset?.kind==='video'||asset?.kind==='image')&&asset.width===width&&asset.height===height&&
+  return (asset?.kind==='video'||asset?.kind==='image')&&width>0&&height>0&&
     kind!=='title'&&alpha===1&&clip.opacity===1&&clip.fadeIn===0&&clip.fadeOut===0&&
     clip.x===0&&clip.y===0&&clip.scale===1&&(clip.scaleY??1)===1&&clip.rotation===0&&
+    (clip.anchorX===undefined||clip.anchorX===.5)&&(clip.anchorY===undefined||clip.anchorY===.5)&&
     !clip.flipX&&!clip.flipY&&(!clip.blendMode||clip.blendMode==='source-over')&&
     !clip.crop&&!asset.crop&&!clip.adjustment&&!clip.compound&&!clip.shape&&!clip.smart&&
-    !clip.chromaKey&&!clip.mask&&!clip.grade&&!clip.effects?.length&&!clip.keyframes?.length&&
+    !clip.chromaKey&&!clip.mask&&!clip.grade&&!clip.effects?.some(effect=>effect.enabled)&&!clip.keyframes?.length&&
     !clip.animation&&!clip.caption;
+}
+
+/** Plain footage doesn't need a WebGPU adapter or shader compilation in
+ * the background. Keep the first continuous single-source run on Canvas2D;
+ * complex scenes remain eligible for the existing GPU compositor. */
+export function canvas2dDirectScene(contract:VideoRenderContract,time:number):boolean{
+  const clips=visibleVideoOperations(contract,time);
+  if(clips.length!==1)return false;
+  // Even an otherwise plain clip may have an authored transition which is
+  // spatially dependent on its neighbors beyond the visible time range.
+  if(transitionEntries(contract.timeline,time,contract.fps).spans.length)return false;
+  const {clip}=clips[0];
+  const asset=contract.timeline.assets.find(item=>item.id===clip.assetId);
+  const kind=contract.timeline.tracks.find(item=>item.id===clip.trackId)?.kind??'video';
+  return !!asset&&!asset.missing&&canDirectCompositeClip(clip,asset,kind,
+    contract.width,contract.height,opacityAt(clip,time));
 }
 
 async function paintDirectSource(ctx:CanvasRenderingContext2D,clip:VideoClip,asset:VideoAsset,
@@ -156,11 +163,20 @@ async function paintDirectSource(ctx:CanvasRenderingContext2D,clip:VideoClip,ass
   const sourceTime=Math.max(0,sourceTimeAt(clip,localTime));
   const rate=playbackRateAt(clip,localTime);
   state.activeSources.add(identity);
-  const image=await state.sources.frame(asset,sourceTime,state.playing&&rate>0,state.signal,rate,identity);
+  // frameDirect hands Canvas2D the decoded HTMLVideoElement instead of an
+  // intermediate source-sized canvas. Old test/source readers can still use
+  // the standard frame() method without changing their contract.
+  const image=await (state.sources.frameDirect?.(asset,sourceTime,state.playing&&rate>0,
+    state.signal,rate,identity)??state.sources.frame(asset,sourceTime,state.playing&&rate>0,state.signal,rate,identity));
   state.signal?.throwIfAborted();
-  // Inaccurate imported asset metadata must never cause resampling artifacts.
-  if(image.width!==width||image.height!==height)return false;
-  ctx.drawImage(image,0,0,width,height);
+  const iw='videoWidth' in image?image.videoWidth:image.width;
+  const ih='videoHeight' in image?image.videoHeight:image.height;
+  if(!iw||!ih)return false;
+  const size=fittedSize(iw,ih,width,height,clip.fit);
+  // The original sourceLayer draws exactly the same fitted rectangle into
+  // an otherwise transparent full-frame layer. paintClip with an identity
+  // transform copies that layer at 1:1, so this is the same single resample.
+  ctx.drawImage(image,0,0,iw,ih,(width-size.width)/2,(height-size.height)/2,size.width,size.height);
   return true;
 }
 
@@ -235,7 +251,19 @@ function expectedSourceIds(contract:VideoRenderContract,time:number,scope='',dep
 async function renderScene(contract:VideoRenderContract,time:number,state:RenderState,scope='',depth=0):Promise<HTMLCanvasElement>{
   if(depth>MAX_SCENE_DEPTH)throw Error('Compound video scene nesting exceeds the supported depth.');
   const {width,height,timeline}=contract;
-  const target=empty(width,height),ctx=target.getContext('2d')!;
+  // Reuse the preview's hidden root buffer when offered. The queue presents
+  // it synchronously before scheduling the next frame; nested compounds and
+  // clip/effect layers always allocate their own independent surfaces.
+  const target=!scope&&depth===0&&state.target?state.target:empty(width,height);
+  if(target.width!==width)target.width=width;
+  if(target.height!==height)target.height=height;
+  const ctx=target.getContext('2d')!;
+  if(!scope&&depth===0&&state.target){
+    // Clear even for transparent projects; an aborted previous render may
+    // have left incomplete pixels in this otherwise reusable scratch buffer.
+    ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
+    ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,width,height);
+  }
   // Compounds may author their own opaque background. A transparent root
   // export does not inherit the project's optional background color.
   if(!contract.transparent||(scope&&timeline.background)){
@@ -263,9 +291,11 @@ async function renderScene(contract:VideoRenderContract,time:number,state:Render
     const local=time-clip.start,asset=state.assets.get(clip.assetId??'');
     if(clip.adjustment){
       const original=empty(width,height);original.getContext('2d')!.drawImage(target,0,0);
-      const effects=await processVideoEffects(original,clip.effects??[],{timestamp:local,sourceTime:local,
+      const context={timestamp:local,sourceTime:local,
         frameIndex:Math.floor(time*contract.fps),fps:contract.fps,referenceWidth:contract.designWidth??width,
-        signal:state.signal,grade:clip.grade,historyKey:`${scope}${clip.id}:adjustment`});
+        signal:state.signal,grade:clip.grade,historyKey:`${scope}${clip.id}:adjustment`};
+      const workerFrame=await state.processed?.process(original,clip.effects,context,clip.grade,context.historyKey);
+      const effects=workerFrame??await processVideoEffects(original,clip.effects??[],context);
       state.signal?.throwIfAborted();
       const alpha=opacityAt(clip,time);
       // Adjustments do not create pixels over transparent areas: they modify
@@ -295,7 +325,11 @@ async function renderScene(contract:VideoRenderContract,time:number,state:Render
     if(asset?.kind==='audio')continue;
     const alpha=opacityAt(clip,time);if(alpha<=0)continue;
     const kind=timeline.tracks.find(t=>t.id===clip.trackId)?.kind??'video';
-    if(canDirectCompositeClip(clip,asset,kind,width,height,alpha)){
+    // Scaled one-pass composition is a live-playback optimization. Standalone
+    // compatibility exports keep their historical two-stage resampling unless
+    // source and output sizes already match exactly.
+    if((state.playing||(asset?.width===width&&asset?.height===height))&&
+      canDirectCompositeClip(clip,asset,kind,width,height,alpha)){
       if(await paintDirectSource(ctx,clip,asset!,local,working,`${scope}${clip.id}`))continue;
     }
     const layer=await processedClip(clip,asset,local,working,kind,`${scope}${clip.id}`);
@@ -307,14 +341,17 @@ async function renderScene(contract:VideoRenderContract,time:number,state:Render
 /** Time is the project clock; editing frames and compatible encoded frames
  * invoke the same compositor with the same scene and effect parameters. */
 export async function renderBrowserPreviewFrame(contract:VideoRenderContract,time:number,
-  sources:PreviewSourceReader,playing=false,signal?:AbortSignal,processed?:ProcessedLayerCache):Promise<HTMLCanvasElement>{
+  sources:PreviewSourceReader,playing=false,signal?:AbortSignal,processed?:ProcessedLayerCache,
+  target?:HTMLCanvasElement,prewarm=true):Promise<HTMLCanvasElement>{
   if(contract.version!==1)throw Error('Unsupported preview render contract.');
   const state:RenderState={contract,sources,playing,signal,activeSources:new Set(),
-    assets:new Map(contract.timeline.assets.map(asset=>[asset.id,asset])),processed};
+    assets:new Map(contract.timeline.assets.map(asset=>[asset.id,asset])),processed,target};
   signal?.throwIfAborted();
   // Reserve all visible and transition/history sources before decoder loads.
   sources.pauseUnused(expectedSourceIds(contract,time));
-  if(playing)sources.prepareUpcoming?.(contract.timeline,time);
+  // The live VideoPreviewCanvas owns a bounded first-frame-aware prewarm
+  // policy. Do not warm again inside the compositor for the same frame.
+  if(playing&&prewarm)sources.prepareUpcoming?.(contract.timeline,time);
   try{return await renderScene(contract,time,state);}
   finally{sources.pauseUnused(state.activeSources);}
 }

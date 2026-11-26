@@ -4,9 +4,8 @@ import {createReadStream,existsSync,statSync} from 'node:fs';
 import {copyFile,link,mkdir,readdir,rm} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 
-/** The full BiRefNet weights have one authoritative source in src-tauri.
- * During dev Vite streams that file; during packaging it becomes ONE frontend
- * resource. We do not copy a second gigabyte into public/ or send it via IPC.
+/** Vite serves the full weights in development and web builds. The desktop
+ * installer carries them as a file so Rust can link the application normally.
  */
 function fullBirefnetResources():Plugin{
   const project=process.cwd();
@@ -19,8 +18,10 @@ function fullBirefnetResources():Plugin{
     const dir=runtimeRoot();return dir?resolve(dir,filename):null;
   };
   const expectedBytes=972666916; // Full FP32 model, never the Lite/FP16 variant
+  let desktopBuild=false;
   return {
     name:'huelith-full-birefnet-local-resources',
+    configResolved(config){desktopBuild=config.mode==='desktop';},
     configureServer(server){
       server.middlewares.use((req,res,next)=>{
         const url=req.url?.split('?')[0]??'';
@@ -56,7 +57,7 @@ function fullBirefnetResources():Plugin{
       await mkdir(resolve(project,'dist/models/birefnet/onnx'),{recursive:true});
       // Always unlink stale outputs. Same-size files are not proof of identity.
       await rm(dest,{force:true});
-      try{await link(weights,dest);}catch{await copyFile(weights,dest);}
+      if(!desktopBuild){try{await link(weights,dest);}catch{await copyFile(weights,dest);}}
       // Prefer the current unextended upstream license, but also accept
       // LICENSE.txt from older Huelith source trees without overwriting it.
       const modelLicense=[

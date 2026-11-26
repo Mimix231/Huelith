@@ -1,5 +1,5 @@
-import {useState} from 'react';
-import {playbackRateAt,retimeClipCurve,sourceBounds,sourceTimeAt,type SpeedPoint} from '../editor/video/clip-timing';
+import {useEffect,useState} from 'react';
+import {MAX_CLIP_SPEED,MIN_CLIP_SPEED,playbackRateAt,retimeClipCurve,sourceBounds,sourceTimeAt,type SpeedPoint} from '../editor/video/clip-timing';
 import type {CropRegion} from '../editor/video/studio-types';
 import {MAX_TIMELINE,type VideoAsset,type VideoClip} from '../editor/video/timeline';
 import {DEFAULT_CHROMA_KEY} from '../editor/video/chroma-key';
@@ -7,7 +7,7 @@ import VideoKeyedValue from './VideoKeyedValue';
 
 type Props={clip:VideoClip;asset?:VideoAsset;time:number;fps:number;section:'crop'|'speed'|'background';visual:boolean;
   onChange:(patch:Partial<VideoClip>,preview?:boolean)=>void;onCommit:()=>void;onError:(message:string)=>void;
-  onPreservePitch?:()=>void;onAnalyzeScenes?:()=>void};
+  linkedAudio?:boolean;onAnalyzeScenes?:()=>void};
 const full:CropRegion={x:0,y:0,width:1,height:1};
 const clamp=(value:number,min:number,max:number)=>Math.max(min,Math.min(max,value));
 const VELOCITIES:readonly [string,readonly number[]][]=[
@@ -19,7 +19,8 @@ const VELOCITIES:readonly [string,readonly number[]][]=[
 function CropControls({clip,onChange}:Pick<Props,'clip'|'onChange'>){
   const [crop,setCrop]=useState(!!clip.crop);
   return <>
-    <label className="hv-field">Framing<select value={clip.fit??'fit'} onChange={event=>onChange({fit:event.target.value as VideoClip['fit']})}>
+    <label className="hv-field">Framing<select value={clip.autoAspectFill?'auto-fill':clip.fit??'fit'} onChange={event=>onChange({fit:event.target.value as VideoClip['fit']})}>
+      {clip.autoAspectFill&&<option value="auto-fill" disabled>Fill (automatic)</option>}
       <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option></select></label>
     <div className="hv-inline-actions">
       <button aria-pressed={!!clip.flipX} onClick={()=>onChange({flipX:!clip.flipX})}>Flip horizontal</button>
@@ -57,20 +58,25 @@ function BackgroundControls({clip,onChange,onCommit}:Pick<Props,'clip'|'onChange
   </>;
 }
 
-function SpeedControls({clip,asset,time,fps,visual,onChange,onError,onPreservePitch,onAnalyzeScenes}:Props){
+function SpeedControls({clip,asset,time,fps,visual,onChange,onError,linkedAudio,onAnalyzeScenes}:Props){
   const rate=playbackRateAt({...clip,holdFrame:undefined},0);
   const [page,setPage]=useState<'Standard'|'Curve'|'Velocity'>('Standard');
   const [standard,setStandard]=useState(String(+Math.abs(rate).toFixed(4)));
   const [reverse,setReverse]=useState(rate<0);
   const [curve,setCurve]=useState<SpeedPoint[]>(()=>clip.speedCurve??[{at:0,rate:Math.abs(rate)},{at:1,rate:Math.abs(rate)}]);
+  useEffect(()=>{
+    setStandard(String(+Math.abs(rate).toFixed(4)));setReverse(rate<0);
+    setCurve(clip.speedCurve??[{at:0,rate:Math.abs(rate)},{at:1,rate:Math.abs(rate)}]);
+  },[rate,clip.sourceMap,clip.speedCurve]);
   const bounds=sourceBounds(clip),distance=bounds[1]-bounds[0];
-  const duration=distance/clamp(Number(standard)||1,.0625,16);
+  const maintainPitch=clip.maintainPitch??!clip.sourceMap;
+  const duration=distance/clamp(Number(standard)||1,MIN_CLIP_SPEED,MAX_CLIP_SPEED);
   function apply(points:SpeedPoint[],backwards=reverse){
     try{
       const edit=retimeClipCurve(clip,points,backwards);
       if(edit.duration!<1/fps-1e-7)throw Error('Choose a speed that leaves at least one project frame.');
       if(clip.start+edit.duration!>MAX_TIMELINE)throw Error('The clip would extend past the six-hour timeline.');
-      onChange(edit);setCurve(points);setStandard(String(+points[0].rate.toFixed(4)));
+      onChange({...edit,maintainPitch});setCurve(points);setStandard(String(+points[0].rate.toFixed(4)));
     }catch(error){onError(String(error));}
   }
   const constant=()=>[{at:0,rate:Number(standard)},{at:1,rate:Number(standard)}];
@@ -80,23 +86,24 @@ function SpeedControls({clip,asset,time,fps,visual,onChange,onError,onPreservePi
         onClick={()=>setPage(name)}>{name}</button>)}
     </nav>
     {page==='Standard'&&<>
-      <VideoKeyedValue label="Speed" value={Number(standard)||1} min={.0625} max={16} step={.0625} unit="×"
-        onValue={value=>setStandard(String(value))} onCommit={()=>{}}/>
-      <VideoKeyedValue label="Target duration" value={duration} min={1/fps} max={Math.max(1/fps,distance*16)} step={1/fps} unit="s" range={false}
-        onValue={value=>setStandard(String(clamp(distance/value,.0625,16)))} onCommit={()=>{}}/>
+      <VideoKeyedValue label="Speed" value={Number(standard)||1} min={MIN_CLIP_SPEED} max={MAX_CLIP_SPEED} step={.0001} unit="×" logRange
+        onValue={value=>setStandard(String(+value.toFixed(4)))} onCommit={()=>{}}/>
+      <VideoKeyedValue label="Target duration" value={duration} min={Math.max(1/fps,distance/MAX_CLIP_SPEED)}
+        max={Math.max(1/fps,distance/MIN_CLIP_SPEED)} step={1/fps} unit="s" range={false}
+        onValue={value=>setStandard(String(clamp(distance/value,MIN_CLIP_SPEED,MAX_CLIP_SPEED)))} onCommit={()=>{}}/>
       <div className="hv-inline-actions"><button onClick={()=>apply(constant())}>Apply speed</button>
         <button onClick={()=>apply([{at:0,rate:1},{at:1,rate:1}],false)}>Reset to 1×</button></div>
     </>}
     {page==='Curve'&&<>
       <svg viewBox="0 0 200 54" className="hv-speed-graph" role="img" aria-label="Speed curve">
         <path d="M0 53H200 M0 27H200 M0 1H200" stroke="#534a61" fill="none"/>
-        <polyline points={curve.map(point=>`${point.at*200},${27-Math.log2(clamp(point.rate,.0625,16))*6.5}`).join(' ')} stroke="#baa5ff" strokeWidth="2" fill="none"/>
+        <polyline points={curve.map(point=>`${point.at*200},${53-52*Math.log(point.rate/MIN_CLIP_SPEED)/Math.log(MAX_CLIP_SPEED/MIN_CLIP_SPEED)}`).join(' ')} stroke="#baa5ff" strokeWidth="2" fill="none"/>
       </svg>
       {curve.map((point,index)=><div className="hv-pair hv-speed-point" key={index}>
         <label className="hv-field">Position %<input type="number" min={1} max={99} value={Math.round(point.at*100)} disabled={index===0||index===curve.length-1}
           onChange={event=>{const at=event.target.valueAsNumber/100;if(Number.isFinite(at))setCurve(items=>items.map((item,i)=>i===index?{...item,at:clamp(at,items[i-1].at+.001,items[i+1].at-.001)}:item));}}/></label>
-        <label className="hv-field">Speed ×<input type="number" min={.0625} max={16} step={.05} value={point.rate}
-          onChange={event=>{const rate=event.target.valueAsNumber;if(Number.isFinite(rate))setCurve(items=>items.map((item,i)=>i===index?{...item,rate:clamp(rate,.0625,16)}:item));}}/></label>
+        <label className="hv-field">Speed ×<input type="number" min={MIN_CLIP_SPEED} max={MAX_CLIP_SPEED} step="any" value={point.rate}
+          onChange={event=>{const rate=event.target.valueAsNumber;if(Number.isFinite(rate))setCurve(items=>items.map((item,i)=>i===index?{...item,rate:clamp(rate,MIN_CLIP_SPEED,MAX_CLIP_SPEED)}:item));}}/></label>
         {index>0&&index<curve.length-1&&<button aria-label={`Remove speed point ${index}`} onClick={()=>setCurve(items=>items.filter((_,i)=>i!==index))}>×</button>}
       </div>)}
       <div className="hv-inline-actions"><button disabled={curve.length>=16} onClick={()=>setCurve(items=>{
@@ -107,11 +114,20 @@ function SpeedControls({clip,asset,time,fps,visual,onChange,onError,onPreservePi
     {page==='Velocity'&&<div className="hv-velocity-presets">{VELOCITIES.map(([name,rates])=><button key={name}
       data-hint={rates.map(rate=>`${rate}×`).join(' → ')} onClick={()=>apply(rates.map((rate,index)=>({at:index/(rates.length-1),rate})))}>{name}</button>)}</div>}
     <output className="hv-duration-readout">Clip duration {clip.duration.toFixed(3)} s</output>
+    {(linkedAudio||asset?.hasAudio!==false&&!clip.audioMuted)&&<label className="hv-source-favorite">
+      <input type="checkbox" checked={maintainPitch} disabled={reverse||clip.holdFrame!==undefined}
+        onChange={event=>onChange({maintainPitch:event.target.checked})}/> Maintain pitch</label>}
+    {maintainPitch&&!reverse&&clip.holdFrame===undefined&&(linkedAudio||asset?.hasAudio!==false&&!clip.audioMuted)&&
+      <label className="hv-field">Retimed audio
+        <select value={clip.gameplayAccents?'accents':'full'} onChange={event=>onChange({gameplayAccents:event.target.value==='accents'})}>
+          <option value="full">Full mix</option><option value="accents">Gameplay Accents</option>
+        </select>
+        {clip.gameplayAccents&&<small>Keep selected impacts from this recording instead of the full mix. Best on gameplay-only audio.</small>}
+      </label>}
     {visual&&<label className="hv-source-favorite"><input type="checkbox" checked={reverse} onChange={event=>{
       setReverse(event.target.checked);apply(page==='Curve'?curve:clip.speedCurve??constant(),event.target.checked);
     }}/> Reverse video</label>}
     <div className="hv-inline-actions">
-      {onPreservePitch&&clip.sourceMap&&rate>0&&clip.holdFrame===undefined&&!clip.audioMuted&&<button onClick={onPreservePitch}>Preserve audio pitch</button>}
       {visual&&asset&&<button onClick={()=>onChange({holdFrame:clip.holdFrame===undefined
         ?Math.max(0,Math.min(asset.duration-.0001,sourceTimeAt(clip,clamp(time-clip.start,0,clip.duration)))):undefined})}>
         {clip.holdFrame===undefined?'Freeze at playhead':'Remove freeze'}</button>}

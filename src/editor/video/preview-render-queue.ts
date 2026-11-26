@@ -28,6 +28,8 @@ export class PreviewRenderQueue<T, R> {
   private latest?:PreviewFrameRequest<T>;
   private active?:{request:PreviewFrameRequest<T>;controller:AbortController};
   private lastPresented='';
+  private lastFailed='';
+  private lastFailedAt=-Infinity;
   private closed=false;
   private busy=false;
 
@@ -43,11 +45,29 @@ export class PreviewRenderQueue<T, R> {
     // Do not repeatedly draw an already presented frame or requeue the same
     // in-flight frame when requestAnimationFrame runs faster than decoding.
     if(request.key===this.lastPresented && !this.active && !this.pending)return;
-    if(request.key===this.latest?.key)return;
+    // A failed first frame must be retryable. Previously `latest` kept the
+    // failed key forever, so a transport waiting at that timestamp could stay
+    // frozen until the user sought or changed the timeline. Retry at most once
+    // per short cooldown to avoid spinning on an unavailable media source.
+    if(request.key===this.latest?.key){
+      if(this.active||this.pending||this.lastPresented===request.key)return;
+      if(this.lastFailed===request.key&&this.now()-this.lastFailedAt<150)return;
+    }
     this.latest=request;
     this.pending=request;
-    if(request.mode==='editing' && this.active?.request.key!==request.key)
-      this.active?.controller.abort();
+    // When Play starts while an edit/seek frame is still decoding, the old
+    // editing request must not monopolize the single preview worker. Likewise
+    // a split or effect edit changes revision while playback is active: abort
+    // the old scene immediately, even though the new request is 'playback'.
+    // Only same-revision, same-generation playback frames may finish while a
+    // newer playback frame is pending (the normal smooth coalescing path).
+    const active=this.active;
+    if(active && active.request.key!==request.key && (
+      request.mode==='editing'||active.request.mode!=='playback'||
+      active.request.revision!==request.revision||
+      active.request.generation!==request.generation)){
+      active.controller.abort();
+    }
     void this.drain();
   }
 
@@ -56,6 +76,8 @@ export class PreviewRenderQueue<T, R> {
     this.pending=undefined;
     this.latest=undefined;
     this.lastPresented='';
+    this.lastFailed='';
+    this.lastFailedAt=-Infinity;
     this.active?.controller.abort();
   }
 
@@ -74,7 +96,12 @@ export class PreviewRenderQueue<T, R> {
     // Showing a frame a quarter second behind the audible transport is worse
     // than dropping it and processing the newest queued frame. For moderately
     // expensive effects, allow a small amount of latency instead of freezing.
-    return latest.seconds>=request.seconds && latest.seconds-request.seconds<=.25;
+    // A fixed 250 ms age limit starves the monitor completely when a real
+    // effect takes longer than that: every finished frame is discarded, so
+    // the viewer sees one frame forever. Present completed work from this
+    // playback run, then render the newest pending time. Pending work remains
+    // bounded to one; seeks, edits and new generations still reject old work.
+    return latest.seconds>=request.seconds;
   }
 
   private async drain(){
@@ -94,9 +121,14 @@ export class PreviewRenderQueue<T, R> {
             // failure; both are routed through the same error callback.
             this.present(result,{request,elapsedMs:this.now()-started});
             this.lastPresented=request.key;
+            this.lastFailed='';
           }
         }catch(error){
-          if(!controller.signal.aborted&&this.stillRelevant(request))this.failed(error,request);
+          if(!controller.signal.aborted&&this.stillRelevant(request)){
+            this.lastFailed=request.key;
+            this.lastFailedAt=this.now();
+            this.failed(error,request);
+          }
         }finally{if(this.active?.controller===controller)this.active=undefined;}
       }
     }finally{

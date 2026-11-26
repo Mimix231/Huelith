@@ -9,7 +9,7 @@ const read=name=>fs.readFileSync(path.join(root,name),'utf8');
 const mockClip={id:'clip1',trackId:'video',assetId:'asset1',start:0,sourceIn:0,duration:10,
   volume:1,opacity:1,fadeIn:0,fadeOut:0,x:0,y:0,scale:1,rotation:0};
 const timeline={tracks:[{id:'video',kind:'video',muted:false,locked:false}],
-  assets:[{id:'asset1',name:'Capture',kind:'video',path:'C:\\clips\\capture.mp4',duration:10}],
+  assets:[{id:'asset1',name:'Capture',kind:'video',path:'C:\\clips\\capture.mp4',duration:10,width:1920,height:1080}],
   clips:[mockClip],background:'#183456'};
 const options={timeline,range:{start:0,end:10},width:1920,height:1080,fps:60,frameCount:600,outputPath:'C:\\clips\\export.mp4'};
 const sampleFilterRecipe={exposure:0,contrast:1.15,saturation:1.05,gamma:1,lift:0,
@@ -25,7 +25,13 @@ function adapter(spans=[]){
   const module={exports:{}};
   vm.runInNewContext(js,{module,exports:module.exports,window:{__TAURI_INTERNALS__:{}},crypto:{randomUUID:()=>'job1'},
     require:name=>{
-      if(name==='./native-capabilities.generated')return {NATIVE_EFFECT_KINDS:['brightness','contrast','saturation','saturate','grayscale','invert','sepia','exposure','gamma','video-filter','outline','pixelate','boxblur','posterize','solarize']};
+      if(name==='./native-capabilities.generated'){
+        const caps={};
+        vm.runInNewContext(ts.transpileModule(read('src/editor/video/native-capabilities.generated.ts'),{
+          compilerOptions:{module:ts.ModuleKind.CommonJS}
+        }).outputText,{exports:caps});
+        return caps;
+      }
       if(name==='@tauri-apps/api/core')return {invoke:async(cmd,args)=>{
         commands.push({cmd,args});
         if(cmd==='media_export_native_timeline'){
@@ -36,9 +42,8 @@ function adapter(spans=[]){
         return true;
       }};
       if(name==='@tauri-apps/api/event')return {listen:async(_name,fn)=>{emit=fn;return()=>{unsubscribed=true;}}};
-      if(name==='./native-media')return {isNativeMediaDesktop:()=>true,probeNativeMedia:async()=>({width:1920,height:1080,frameRateNumerator:60,frameRateDenominator:1,duration100ns:null}),
-        decodeNativePreview:async()=>({width:2,height:2,rgba:Array(16).fill(255)})};
-      if(name==='./export-verification')return {verifyEncodedVideo:(settings,report)=>assert.equal(settings.frameCount,report.framesWritten)};
+      if(name==='./native-media')return {isNativeMediaDesktop:()=>true,
+        verifySavedMp4:async(settings,{report})=>assert.equal(settings.frameCount,report.framesWritten)};
       if(name==='./library')return {resolvedAssetPath:async a=>a.path};
       if(name==='./audio-plan')return {timelineAudioSources:()=>[]};
       if(name==='./transition-placement')return {authoredTransitions:()=>spans};
@@ -86,6 +91,25 @@ test('native compiler preserves titles and rejects truly unimplemented effects',
   assert.equal(planned.clips[0].title,'Hello Huelith');
   await assert.rejects(api.prepareNativeTimelinePlan({...options,timeline:{...timeline,
     clips:[{...mockClip,effects:[{kind:'video-motion-trail',enabled:true,amount:80}]}]}}),/cannot yet reproduce clip/);
+});
+test('Hyper Outline titles and footage Vignette stay in one native HEVC export',async()=>{
+  const {api}=adapter();
+  const vignette={kind:'vignette',enabled:true,amount:75,parameters:{centerX:40,centerY:45,feather:60}};
+  const hyper={kind:'sig_0',enabled:true,amount:65,color:'#b579ff',referenceWidth:960,
+    parameters:{radius:8,softness:20,silhouetteMode:'auto'}};
+  const edited={...timeline,tracks:[{id:'title',kind:'title'},...timeline.tracks],
+    clips:[{...mockClip,effects:[vignette]},
+      {...mockClip,id:'title1',trackId:'title',assetId:undefined,title:'Opening title',effects:[hyper]}]};
+  assert.equal(api.collectNativeRenderIssues(edited,options.range,options).length,0);
+  const plan=await api.prepareNativeTimelinePlan({...options,timeline:edited,codec:'hevc',encoderInput:'auto'});
+  assert.equal(plan.stream.codec,'hevc');
+  assert.equal(plan.stream.encoderInput,'auto');
+  assert.deepEqual(plan.clips[0].effects[0],vignette);
+  assert.deepEqual(plan.clips[1].effects[0],hyper);
+  const scaled={width:1280,height:720};
+  const issues=api.collectNativeRenderIssues(edited,options.range,scaled);
+  assert.deepEqual(Array.from(issues,i=>i.clipId),['clip1']);
+  await assert.rejects(api.prepareNativeTimelinePlan({...options,...scaled,timeline:edited}),/resized/);
 });
 test('native compiler preserves real video-filter lookup recipe instead of rejecting the clip',async()=>{
   const {api}=adapter();
@@ -136,8 +160,9 @@ test('model makes native export authoritative and removes obsolete decoder-selec
 });
 test('cleanup lists obsolete decoder and native-parity bridge but protects the new native engine',()=>{
   const manifest=JSON.parse(read('scripts/obsolete-migration-files.json'));
-  assert.ok(manifest.obsolete.length>=6);
-  for(const name of manifest.obsolete)assert.equal(fs.existsSync(path.join(root,name)),false);
+  assert.deepEqual(manifest.obsolete,[]);
+  assert.ok(manifest.retired.length>=6);
+  for(const name of manifest.retired)assert.equal(fs.existsSync(path.join(root,name)),false);
   const code=read('scripts/cleanup-migrated.mjs');
   assert.match(code,/native_timeline\.rs/);
   assert.match(code,/existsSync\(resolve\(root,file\)\)/);

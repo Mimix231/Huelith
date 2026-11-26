@@ -1,7 +1,7 @@
 import type {NativeFrameStages} from './native-media';
 /** Presentation-only export telemetry. Never skips, coalesces, or fabricates frames. */
 export type ExportPhase = 'preparing' | 'initializing' | 'rendering' | 'finalizing' | 'verifying' | 'verified';
-export type ExportFrameTelemetry = { phase: ExportPhase; renderMs?: number; encodeMs?: number; elapsedMs?: number; sourceMs?:number; compositeMs?:number; readbackMs?:number; envelopeMs?:number; native?:NativeFrameStages; staticReuse?:boolean; sourceBackend?:string; previewDataUrl?:string };
+export type ExportFrameTelemetry = { phase: ExportPhase; renderMs?: number; encodeMs?: number; elapsedMs?: number; sourceMs?:number; compositeMs?:number; readbackMs?:number; envelopeMs?:number; native?:NativeFrameStages; staticReuse?:boolean; sourceBackend?:string; previewDataUrl?:string; rgbaBytes?:number; reusedFrame?:boolean };
 export type ExportProgress = { message:string; fraction:number; fps:number; remainingSeconds:number|null; previewDataUrl?:string };
 
 export function formatExportDuration(seconds:number):string {
@@ -14,10 +14,9 @@ export function formatExportDuration(seconds:number):string {
 /** An acknowledged encode is authoritative; the display rate is throttled, not the job. */
 export function createExportProgressTracker(
   emit:(value:ExportProgress)=>void,
-  opts:{intervalMs?:number;now?:()=>number;frameBytes?:number}={},
+  opts:{intervalMs?:number;now?:()=>number}={},
 ){
   const now=opts.now??(()=>performance.now()),interval=Math.max(80,opts.intervalMs??200);
-  const frameBytes=opts.frameBytes&&Number.isSafeInteger(opts.frameBytes)&&opts.frameBytes>0?opts.frameBytes:0;
   const begin=now();let last=-Infinity,lastFrame=0,lastTime=begin,speed=0;
   let measurements=0,renderTotal=0,decodeTotal=0,composeTotal=0,encodeTotal=0;
   let nativeMeasurements=0,readbackTotal=0,envelopeTotal=0,nativeCopyTotal=0,queueTotal=0,
@@ -33,10 +32,11 @@ export function createExportProgressTracker(
   return (completed:number,total:number,details?:ExportFrameTelemetry)=>{
     const current=now();
     const isTerminal=details?.phase==='verified';
+    const frameBytes=details?.rgbaBytes??0;
     if(details?.phase==='rendering'&&Number.isFinite(details.renderMs)&&Number.isFinite(details.encodeMs)){
       measurements++;renderTotal+=details.renderMs!;encodeTotal+=details.encodeMs!;
-      if(details.sourceBackend==='Rust retained-frame encoder')repeatedFrames++;
-      else if(frameBytes)transferredBytes+=frameBytes;
+      if(details.reusedFrame)repeatedFrames++;
+      transferredBytes+=frameBytes;
       decodeTotal+=Number.isFinite(details.sourceMs)?details.sourceMs!:0;
       composeTotal+=Number.isFinite(details.compositeMs)?details.compositeMs!:0;
       if(measurements%40===1)renderSamples.push(details.renderMs!);
@@ -63,7 +63,8 @@ export function createExportProgressTracker(
       lastFrame=completed;lastTime=current;
     }
     const safeTotal=Math.max(1,total);
-    const fps=Math.max(0,speed);
+    const totalSeconds=Math.max(.001,(details?.elapsedMs||current-begin)/1000);
+    const fps=isTerminal&&measurements>0?completed/totalSeconds:Math.max(0,speed);
     const remaining=fps>0.05&&completed<total?(total-completed)/fps:null;
     const label=details?.phase==='preparing'?'Loading source footage and composing first frame'
       :details?.phase==='initializing'?'Starting Windows Media Foundation encoder'
@@ -74,7 +75,7 @@ export function createExportProgressTracker(
     // Raw pixel throughput is NOT network download speed or final MP4 bitrate.
     // It is the count of ACKNOWLEDGED 4-byte-per-pixel frames per second.
     const rate=details?.phase==='rendering'&&fps>0?` · ${fps.toFixed(1)} fps`+
-      (details?.sourceBackend==='Rust retained-frame encoder'?' · retained frame (no RGBA IPC)':
+      (details?.reusedFrame?' · retained frame':
         frameBytes?` · raw ${(fps*frameBytes/1_000_000).toFixed(1)} MB/s`:''):'';
     const steps=details?.phase==='rendering'&&Number.isFinite(details.renderMs)&&Number.isFinite(details.encodeMs)
       ?` · render ${details.renderMs!.toFixed(0)} ms / encode ${details.encodeMs!.toFixed(0)} ms`:'';
@@ -91,14 +92,14 @@ export function createExportProgressTracker(
     const fraction=isTerminal?1:Math.min(.995,Math.max(0,completed/safeTotal));
     last=current;
     const summary=isTerminal&&measurements>0
-      ?` · ${measurements.toLocaleString()} frames in ${formatExportDuration((current-begin)/1000)}`+
-        ` · render avg ${(renderTotal/measurements).toFixed(1)} ms (p95 ${percentile(renderSamples,.95).toFixed(1)} ms)`+
+      ?` · ${completed.toLocaleString()} frames in ${totalSeconds.toFixed(2)} s · ${fps.toFixed(1)} fps`+
+        ` · sampled render avg ${(renderTotal/measurements).toFixed(1)} ms (p95 ${percentile(renderSamples,.95).toFixed(1)} ms)`+
         ` · decode ${(decodeTotal/measurements).toFixed(1)} ms`+
         ` · composite ${(composeTotal/measurements).toFixed(1)} ms`+
         ` · readback ${(readbackTotal/measurements).toFixed(1)} ms`+
         ` · envelope ${(envelopeTotal/measurements).toFixed(1)} ms`+
         ` · encode round-trip ${(encodeTotal/measurements).toFixed(1)} ms · ${sawDecoder}`+
-        (frameBytes?` · actual RGBA IPC ${(transferredBytes/Math.max(.001,(current-begin)/1000)/1_000_000).toFixed(1)} MB/s`+
+        (transferredBytes||repeatedFrames?` · actual RGBA IPC ${(transferredBytes/totalSeconds/1_000_000).toFixed(1)} MB/s`+
           ` · ${repeatedFrames} native frame repeats`:'')+
         (nativeMeasurements?` · native buffer ${(bufferTotal/nativeMeasurements).toFixed(1)}`+
           ` / convert ${(convertTotal/nativeMeasurements).toFixed(1)}`+

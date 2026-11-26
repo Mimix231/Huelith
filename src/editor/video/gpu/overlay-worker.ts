@@ -6,8 +6,9 @@ import type {Effect} from '../../types';
 import type {VideoEffect,VideoFrameContext} from '../effects/types';
 import type {VideoClip} from '../timeline';
 const scope=self as unknown as DedicatedWorkerGlobalScope;
-scope.onmessage=async(event:MessageEvent<{id:number;bitmap:ImageBitmap;effects:VideoEffect[];
+scope.onmessage=async(event:MessageEvent<{prepare:true}|{id:number;bitmap:ImageBitmap;effects:VideoEffect[];
   context:Pick<VideoFrameContext,'timestamp'|'sourceTime'|'frameIndex'|'fps'|'referenceWidth'>;grade?:VideoClip['grade']}>)=>{
+  if('prepare' in event.data){await import('../process-effects').catch(()=>{});return;}
   const {id,bitmap,effects,context,grade}=event.data;
   try{
     const source=createSurface();source.width=bitmap.width;source.height=bitmap.height;

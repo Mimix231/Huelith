@@ -13,8 +13,10 @@ import {validChromaKey,type ChromaKey} from './chroma-key';
 import {validRecordingCredit, type RecordingCredit} from './recording-credit';
 import {gradeFromOffset,validVideoGrade,type VideoGrade} from './color-tools';
 import {validSmartFootage,type SmartFootage} from './smart-footage';
+import {validAudioDynamics,type AudioDynamics} from './audio-dynamics';
 export type MediaKind = 'video' | 'audio' | 'image';
 export type TrackKind = 'video' | 'audio' | 'title';
+export const MAX_VIDEO_TRACKS=256;
 export interface VideoAsset {
   id: string; name: string; path: string; kind: MediaKind;
   duration: number; width?: number; height?: number; missing?: boolean;
@@ -32,20 +34,33 @@ export interface VideoAsset {
   libraryId?:string;crop?:CropRegion;sticker?:boolean;animated?:boolean;animationDuration?:number;waveform?:number[];
 }
 export type VideoSourceSelect = {id:string;name:string;in:number;out:number};
+export type TrackDucking=Ducking&{triggerTrackId:string;sensitivity:number;minimumGain:number};
+export type AudioStem='dialogue'|'game'|'music';
 export interface VideoTrack { id: string; name: string; kind: TrackKind; muted: boolean; locked: boolean; syncLock?:boolean; gain?:number; audioSolo?:boolean; pan?:number;
   folder?: string;
+  height?: number;
+  collapsed?: boolean;
+  color?: string;
+  gainKeys?: ParameterKey[];
+  panKeys?: ParameterKey[];
+  ducking?: TrackDucking;
+  dynamics?: AudioDynamics;
+  audioStem?:AudioStem;
   purpose?:'captions'|'stickers'|'text'|'dialogue'|'adjustment'|'compound'|'camera-angle'|'camera-program'; }
 export interface VideoClip {
   id: string; trackId: string; assetId?: string; title?: string;
   start: number; sourceIn: number; duration: number;
   volume: number; opacity: number; fadeIn: number; fadeOut: number;
   x: number; y: number; scale: number; scaleY?:number;rotation: number;
+  /** Rotation/scale pivot in normalized canvas coordinates; center by default. */
+  anchorX?:number;anchorY?:number;
   effects?: VideoEffect[];
   transitionIn?: VideoTransition;
   transitionOut?: VideoTransition;
   textStyle?:VideoTextStyle;keyframes?:ClipTransformKey[];animation?:ClipAnimation;caption?:ClipCaption;
   crop?:CropRegion;
   fit?:'fit'|'fill'|'stretch';
+  autoAspectFill?:true;
   flipX?:boolean;
   flipY?:boolean;
   blendMode?:ClipBlendMode;
@@ -53,6 +68,9 @@ export interface VideoClip {
   chromaKey?:ChromaKey;
   adjustment?:boolean;
   sourceMap?:SourceTimeKey[];
+  maintainPitch?:boolean;
+  gameplayAccents?:boolean;
+  audioCrossfadeIn?:{previous:string;duration:number};
   speedCurve?:SpeedPoint[];
   holdFrame?:number;
   audioMuted?:boolean;
@@ -68,6 +86,7 @@ export interface VideoClip {
   grade?:VideoGrade;
   smart?:SmartFootage;
   linkId?:string;
+  groupId?:string;
   shape?:VideoShape;
   labelColor?: string;
 }
@@ -106,7 +125,7 @@ export function isVideoTimeline(value: unknown, depth = 0): value is VideoTimeli
     && ['beat','marker'].includes(marker.kind) && (marker.label===undefined || typeof marker.label==='string' && marker.label.length<=120)))) return false;
   if(v.background!==undefined&&!/^#[0-9a-f]{6}$/i.test(v.background))return false;
   if (!Array.isArray(v.assets) || !Array.isArray(v.tracks) || !Array.isArray(v.clips)
-    || v.assets.length > 512 || v.tracks.length > 24 || v.clips.length > 4096) return false;
+    || v.assets.length > 512 || v.tracks.length > MAX_VIDEO_TRACKS || v.clips.length > 4096) return false;
   const assets = new Map<string,VideoAsset>(); const tracks = new Map<string, TrackKind>(); const clips = new Set<string>();
   for (const a of v.assets) {
     if (!a || typeof a.id !== 'string' || !a.id || assets.has(a.id) || typeof a.name !== 'string' || typeof a.path !== 'string'
@@ -134,7 +153,16 @@ export function isVideoTimeline(value: unknown, depth = 0): value is VideoTimeli
   for (const t of v.tracks) {
     if (!t || typeof t.id !== 'string' || !t.id || tracks.has(t.id) || typeof t.name !== 'string'
       || !['video', 'audio', 'title'].includes(t.kind) || typeof t.muted !== 'boolean' || typeof t.locked !== 'boolean'
-      || [t.syncLock,t.audioSolo].some(value=>value!==undefined&&typeof value!=='boolean')
+      || [t.syncLock,t.audioSolo,t.collapsed].some(value=>value!==undefined&&typeof value!=='boolean')
+      || t.height!==undefined&&(!Number.isInteger(t.height)||t.height<44||t.height>160)
+      || t.color!==undefined&&(typeof t.color!=='string'||!/^#[0-9a-f]{6}$/i.test(t.color))
+      || t.gainKeys!==undefined&&!validParameterKeys(t.gainKeys,0,2)
+      || t.panKeys!==undefined&&!validParameterKeys(t.panKeys,-1,1)
+      || t.dynamics!==undefined&&!validAudioDynamics(t.dynamics)
+      || t.audioStem!==undefined&&!['dialogue','game','music'].includes(t.audioStem)
+      || t.ducking!==undefined&&(!t.ducking||typeof t.ducking.triggerTrackId!=='string'||t.ducking.triggerTrackId===t.id||
+        ![t.ducking.amount,t.ducking.sensitivity,t.ducking.minimumGain].every(value=>finite(value)&&value>=0&&value<=1)||
+        ![t.ducking.attack,t.ducking.release].every(value=>finite(value)&&value>=0&&value<=10))
       || t.gain!==undefined&&(!finite(t.gain)||t.gain<0||t.gain>2)||t.pan!==undefined&&(!finite(t.pan)||Math.abs(t.pan)>1)) return false;
     tracks.set(t.id, t.kind);
   }
@@ -144,8 +172,10 @@ export function isVideoTimeline(value: unknown, depth = 0): value is VideoTimeli
       || c.start < 0 || c.sourceIn < 0 || c.duration < 1/240 - 1e-7 || c.start+c.duration > MAX_TIMELINE
       || c.volume < 0 || c.volume > 2 || c.opacity < 0 || c.opacity > 1 || c.scale < 0.05 || c.scale > 8
       || c.scaleY!==undefined&&(!finite(c.scaleY)||c.scaleY<.05||c.scaleY>8)
+      || c.anchorX!==undefined&&(!finite(c.anchorX)||c.anchorX<0||c.anchorX>1)
+      || c.anchorY!==undefined&&(!finite(c.anchorY)||c.anchorY<0||c.anchorY>1)
       || c.fadeIn < 0 || c.fadeOut < 0 || c.fadeIn+c.fadeOut > c.duration + .001
-      || c.linkId!==undefined&&(typeof c.linkId!=='string'||!c.linkId||c.linkId.length>80)) return false;
+      || [c.linkId,c.groupId].some(value=>value!==undefined&&(typeof value!=='string'||!value||value.length>80))) return false;
     if (c.effects !== undefined && !validVideoEffects(c.effects) ||
       c.transitionIn !== undefined && (!validTransition(c.transitionIn,c.duration)||c.transitionIn.placement==='end') ||
       c.transitionOut !== undefined && (!validTransition(c.transitionOut,c.duration)||c.transitionOut.placement!=='end')) return false;
@@ -156,13 +186,20 @@ export function isVideoTimeline(value: unknown, depth = 0): value is VideoTimeli
       ||![c.shape.fill,c.shape.stroke].every(color=>typeof color==='string'&&/^#[0-9a-f]{6}$/i.test(color))
       ||!finite(c.shape.strokeWidth)||c.shape.strokeWidth<0||c.shape.strokeWidth>.1))return false;
     if(c.caption!==undefined&&(!c.caption||!['manual','srt','vtt','speech'].includes(c.caption.source)
+      ||c.caption.needsReview!==undefined&&typeof c.caption.needsReview!=='boolean'
       ||c.caption.words!==undefined&&(!Array.isArray(c.caption.words)||!c.caption.words.every(word=>typeof word.text==='string'&&finite(word.start)&&finite(word.end)&&word.start>=0&&word.end>=word.start))))return false;
     if (c.smart !== undefined && !validSmartFootage(c.smart)
       || c.grade !== undefined && !validVideoGrade(c.grade)
       || c.crop !== undefined && !validCrop(c.crop)
       || c.fit !== undefined && !['fit','fill','stretch'].includes(c.fit)
+      || c.autoAspectFill !== undefined && (c.autoAspectFill!==true||c.fit!=='fill')
       || c.blendMode !== undefined && !BLEND_MODES.includes(c.blendMode)
       || c.sourceMap !== undefined && (!validSourceMap(c.sourceMap) || Math.abs(c.sourceMap[0].source-c.sourceIn)>1e-5)
+      || c.maintainPitch !== undefined && typeof c.maintainPitch !== 'boolean'
+      || c.gameplayAccents !== undefined && typeof c.gameplayAccents !== 'boolean'
+      || c.audioCrossfadeIn !== undefined && (!c.audioCrossfadeIn||typeof c.audioCrossfadeIn.previous!=='string'
+        ||!c.audioCrossfadeIn.previous||c.audioCrossfadeIn.previous===c.id||c.audioCrossfadeIn.previous.length>120
+        ||!finite(c.audioCrossfadeIn.duration)||c.audioCrossfadeIn.duration<=0||c.audioCrossfadeIn.duration>12)
       || c.speedCurve !== undefined && (!c.sourceMap||!validSpeedCurve(c.speedCurve))
       || c.holdFrame !== undefined && (!finite(c.holdFrame) || c.holdFrame < 0)
       || c.mask !== undefined && (!c.mask || !['rectangle','ellipse','polygon'].includes(c.mask.shape) || !validCrop(c.mask.region)
@@ -221,7 +258,7 @@ export function activeClips(timeline: VideoTimeline, time: number): VideoClip[] 
       const group=groups.get(clip.trackId)??[];
       group.push(clip);groups.set(clip.trackId,group);
     }
-    const lanes=timeline.tracks.slice().reverse().filter(track=>!track.muted).map(track=>{
+    const lanes=timeline.tracks.slice().reverse().filter(track=>!track.muted&&groups.has(track.id)).map(track=>{
       const clips=(groups.get(track.id)??[]).sort((a,b)=>a.start-b.start);
       let end=0;
       return {clips,ends:clips.map(clip=>end=Math.max(end,clip.start+clip.duration))};
@@ -265,7 +302,7 @@ export function addTitle(t: VideoTimeline, at:number, title:string, preferredTra
   const available=eligible.filter(r=>!t.clips.some(c=>c.trackId===r.id&&c.start<start+duration&&c.start+c.duration>start));
   let track=available.find(r=>r.id===preferredTrackId)??available[0],tracks=t.tracks;
   if(!eligible.length&&t.tracks.some(r=>r.kind==='title'&&r.purpose!=='captions'))throw Error('No unlocked title track');
-  if(!track){if(tracks.length>=24)throw Error('The project track limit is reached. Reuse or remove an empty track.');
+  if(!track){if(tracks.length>=MAX_VIDEO_TRACKS)throw Error('The project track limit is reached. Reuse or remove an empty track.');
     track={id:id(),name:`Text ${tracks.filter(r=>r.kind==='title'&&r.purpose!=='captions').length+1}`,kind:'title',muted:false,locked:false,purpose:'text'};tracks=[track,...tracks];}
   const clip:VideoClip={id:id(),trackId:track.id,title,start,sourceIn:0,duration,
     volume:0,opacity:1,fadeIn:0,fadeOut:0,x:0,y:0,scale:1,rotation:0};
@@ -285,7 +322,7 @@ export function splitClip(t:VideoTimeline,clipId:string,at:number,minimum=MIN_CL
     at < c.start+minimum-1e-7 || at > c.start+c.duration-minimum+1e-7) return {timeline:t};
   const leftDuration=at-c.start, rightDuration=c.duration-leftDuration;
   const right:VideoClip={...c,id:id(),start:at,sourceIn:Math.max(0,sourcePosition(c,leftDuration)),duration:rightDuration,
-    sourceMap:offsetSourceMap(c,leftDuration),speedCurve:undefined,volumeKeys:offsetVolumeKeys(c,leftDuration),
+    sourceMap:offsetSourceMap(c,leftDuration),speedCurve:undefined,volumeKeys:offsetVolumeKeys(c,leftDuration),audioCrossfadeIn:undefined,
     fadeIn:0,fadeOut:Math.min(c.fadeOut,rightDuration),audioFadeIn:c.audioFadeIn===undefined?undefined:0,
     audioFadeOut:c.audioFadeOut===undefined?undefined:Math.min(c.audioFadeOut,rightDuration),transitionIn:undefined,
     transitionOut:c.transitionOut&&{...c.transitionOut,duration:Math.min(c.transitionOut.duration,rightDuration)},
@@ -297,7 +334,9 @@ export function splitClip(t:VideoTimeline,clipId:string,at:number,minimum=MIN_CL
   const left={...c,duration:leftDuration,speedCurve:undefined,fadeOut:0,fadeIn:Math.min(c.fadeIn,leftDuration),transitionOut:undefined,
     audioFadeOut:c.audioFadeOut===undefined?undefined:0,audioFadeIn:c.audioFadeIn===undefined?undefined:Math.min(c.audioFadeIn,leftDuration),
     transitionIn:c.transitionIn?{...c.transitionIn,duration:Math.min(c.transitionIn.duration,leftDuration)}:undefined};
-  return {timeline:{...t,clips:[...t.clips.filter(c=>c.id!==clipId),left,right]},rightId:right.id};
+  const peers=t.clips.filter(item=>item.id!==clipId).map(item=>item.audioCrossfadeIn?.previous===c.id
+    ?{...item,audioCrossfadeIn:{...item.audioCrossfadeIn,previous:right.id}}:item);
+  return {timeline:{...t,clips:[...peers,left,right]},rightId:right.id};
 }
 export function trimClip(t:VideoTimeline,clipId:string,edge:'left'|'right',seconds:number,minimum=MIN_CLIP):VideoTimeline {
   const c=t.clips.find(c=>c.id===clipId);if(!c||t.tracks.find(r=>r.id===c.trackId)?.locked)return t;
@@ -349,9 +388,12 @@ export function snapTime(t:VideoTimeline,time:number,excludeId:string|ReadonlySe
   const close=targets.reduce((best,current)=>Math.abs(time-current)<Math.abs(time-best)?current:best,Infinity);
   return Math.abs(close-time)<=tolerance?close:Math.max(0,time);
 }
-export function newTrack(t:VideoTimeline,kind:TrackKind):VideoTimeline{
-  if(t.tracks.length>=24)return t;
+export function newTrack(t:VideoTimeline,kind:TrackKind,purpose?:VideoTrack['purpose']):VideoTimeline{
+  if(t.tracks.length>=MAX_VIDEO_TRACKS)return t;
   const num=t.tracks.filter(r=>r.kind===kind).length+1;
-  return {...t,tracks:[...t.tracks,{id:id(),name:`${kind==='title'?'Titles':kind==='video'?'Video':'Audio'} ${num}`,
-    kind,muted:false,locked:false}]};
+  const track={id:id(),name:`${purpose==='captions'?'Captions':kind==='title'?'Titles':kind==='video'?'Video':'Audio'} ${num}`,
+    kind,muted:false,locked:false,purpose};
+  const insertion=kind==='audio'?t.tracks.length:t.tracks.findIndex(row=>row.kind===kind||row.kind==='audio');
+  const tracks=[...t.tracks];tracks.splice(insertion<0?tracks.length:insertion,0,track);
+  return {...t,tracks};
 }

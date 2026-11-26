@@ -205,7 +205,7 @@ export interface RasterLayer extends LayerBase {
   type: 'raster';
   /** Editable, full-resolution alpha mask. Source pixels remain untouched. */
   cutoutMask?: { data: string; width: number; height: number; enabled: boolean;
-    editable?: {shapes:CutoutShape[];feather:number;expand:number;smoothing:boolean;baseData?:string}; };
+    editable?: {shapes:CutoutShape[];feather:number;expand:number;smoothing:boolean;removeSpill?:boolean;baseData?:string}; };
   image: string;
   imageWidth?: number;
   imageHeight?: number;
@@ -597,9 +597,10 @@ function validCutoutMask(value: unknown): boolean {
       finite(value.editable.feather) && Math.abs(value.editable.feather as number) <= 40 &&
       finite(value.editable.expand) && Math.abs(value.editable.expand as number) <= 40 &&
       typeof value.editable.smoothing === 'boolean' &&
+      (value.editable.removeSpill===undefined||typeof value.editable.removeSpill==='boolean') &&
       (value.editable.baseData===undefined||(typeof value.editable.baseData==='string' && /^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(value.editable.baseData) && value.editable.baseData.length <=160_000_000)) &&
       value.editable.shapes.every(item => record(item) && typeof item.id === 'string' && item.id.length < 120 &&
-        ['keep','remove','eraser','line','lasso','polygon','rectangle','ellipse'].includes(String(item.tool)) &&
+        ['keep','remove','eraser','refine','line','lasso','polygon','rectangle','ellipse'].includes(String(item.tool)) &&
         ['keep','remove'].includes(String(item.operation)) && finite(item.size) && item.size>0 && item.size <= 4096 &&
         Array.isArray(item.points) && item.points.length>0 && item.points.length <= 20000 &&
         item.points.every(point=>record(point)&&finite(point.x)&&finite(point.y)&&Math.abs(point.x)<=65536&&Math.abs(point.y)<=65536))));

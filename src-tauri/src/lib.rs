@@ -1,11 +1,14 @@
 mod aurora;
+mod font_catalog;
 mod media;
 mod projects;
 mod video_library;
 mod video_captions;
 mod video_recordings;
 mod video_workspace;
-use std::collections::BTreeSet;
+mod png_sequence;
+#[cfg(windows)]
+mod birefnet;
 use tauri::Manager;
 
 #[tauri::command]
@@ -25,32 +28,45 @@ async fn video_close_monitor(app:tauri::AppHandle)->Result<(),String>{
     Ok(())
 }
 
-/// Enumerate native font families without maintaining a platform-specific preset list.
+/// Installed families used by all editor font pickers.
 #[tauri::command]
 async fn list_system_fonts() -> Vec<String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
+    tauri::async_runtime::spawn_blocking(font_catalog::installed_families)
+        .await.unwrap_or_default()
+}
 
-        let mut families = BTreeSet::new();
-        for face in database.faces() {
-            for (family, _) in &face.families {
-                let name = family.trim();
-                if !name.is_empty() {
-                    families.insert(name.to_owned());
-                }
-            }
-        }
-        families.into_iter().collect()
-    })
-    .await
-    .unwrap_or_default()
+#[tauri::command]
+async fn refresh_system_fonts() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(font_catalog::refresh_installed_families)
+        .await.unwrap_or_default()
+}
+
+/// Return exact installed font data as binary, not a JSON array or a file path.
+/// The Tauri/WebView client constructs a FontFace from these bytes so its
+/// Canvas2D and GPU-overlay text matches the selected native font.
+#[tauri::command]
+async fn load_system_font(
+    family: String, weight: u16, italic: bool,
+) -> Result<tauri::ipc::Response, String> {
+    let (bytes, index) = tauri::async_runtime::spawn_blocking(move || {
+        font_catalog::font_bytes(&family, weight, italic)
+    }).await.map_err(|e| e.to_string())??;
+    // FontFace binary input doesn't expose a face selector for TTC collections.
+    // Refuse an incorrect face rather than displaying a different font.
+    if index != 0 {
+        return Err("This font belongs to a multi-face collection that WebView cannot select explicitly".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder=tauri::Builder::default();
+    #[cfg(windows)]
+    let builder=builder.manage(birefnet::CutoutEngine::default());
+    builder
         .manage(media::MediaExportSessions::default())
+        .manage(png_sequence::PngSequences::default())
         .manage(media::NativeTimelineJobs::default())
         .manage(media::native_timeline::NativeTimelinePreviews::default())
         .manage(media::PreviewAudioSessions::default())
@@ -62,13 +78,22 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            birefnet::birefnet_predict,
             list_system_fonts,
+            refresh_system_fonts,
+            load_system_font,
             video_library::video_library_file,
             video_recordings::video_store_recording,
             video_workspace::video_scan_media,
             video_workspace::video_create_delivery_folder,
             video_workspace::video_write_delivery_text,
             video_workspace::video_resume_png_sequence,
+            png_sequence::video_begin_png_sequence,
+            png_sequence::video_source_revisions,
+            png_sequence::video_push_png_frame,
+            png_sequence::video_finish_png_sequence,
+            png_sequence::video_cancel_png_sequence,
             video_workspace::video_open_delivery,
             video_open_monitor,
             video_close_monitor,
@@ -92,6 +117,7 @@ pub fn run() {
             media::media_transcode_file,
             media::recording_tools::video_prepare_recording,
             media::recording_tools::video_find_cached_proxies,
+            media::recording_tools::video_remove_cached_proxy,
             media::recording_tools::video_scene_cuts,
             media::recording_tools::video_measure_loudness,
             media::recording_tools::video_cancel_recording,

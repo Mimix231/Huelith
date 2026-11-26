@@ -1,13 +1,13 @@
 import {createContext,memo,useContext,useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
-import {motion,useReducedMotion} from 'motion/react';
+import {AnimatePresence,motion,useReducedMotion} from 'motion/react';
 import {catalogChanged,noteCatalogUse,readCatalogPreferences,toggleCatalogPin} from '../editor/video/catalog-preferences';
 import type {VideoJobTask} from './useVideoJobs';
-import {Add,AutoAwesomeOutlined,ClosedCaptionOutlined,ColorLensOutlined,GridViewOutlined,MovieOutlined,MusicNoteOutlined,Search,SentimentSatisfiedAltOutlined,TextFields,Tune,WallpaperOutlined,AnimationOutlined,VideoLibraryOutlined} from '@mui/icons-material';
+import {Add,AutoAwesomeOutlined,ChevronRight,ClosedCaptionOutlined,ColorLensOutlined,GridViewOutlined,MovieOutlined,MusicNoteOutlined,Search,SentimentSatisfiedAltOutlined,TextFields,Tune,WallpaperOutlined,AnimationOutlined,VideoLibraryOutlined} from '@mui/icons-material';
 import {Menu,MenuItem,Divider,ListSubheader} from '@mui/material';
 import type {VideoProject} from '../editor/project-hub';
 import type {VideoAsset,VideoClip,VideoTimeline} from '../editor/video/timeline';
 import {VIDEO_EFFECT_CATALOG,VIDEO_TEMPORAL_KINDS,VIDEO_TIME_VARYING_KINDS} from '../editor/video/effects/catalog';
-import {FEATURED_VIDEO_EFFECTS,VIDEO_LIBRARY_EFFECT_NAMES,VIDEO_PREVIEW_ALPHA_KINDS,VIDEO_PREVIEW_BRIGHT_KINDS} from '../editor/video/effect-previews';
+import {FEATURED_VIDEO_EFFECTS,VIDEO_LIBRARY_EFFECT_NAMES} from '../editor/video/effect-previews';
 import type {VideoEffect} from '../editor/video/effects/types';
 import {VIDEO_FILTERS} from '../editor/video/filters';
 import {TEXT_TEMPLATES,type TextTemplate} from '../editor/video/text-templates';
@@ -19,9 +19,11 @@ import {readLocalMedia,toggleLocalMedia,type LocalMediaEntry} from '../editor/vi
 import {sceneUsesAsset} from '../editor/video/sequences';
 import {VIDEO_COMPOSITIONS} from '../editor/video/compositions';
 import {MOTION_PRESETS} from '../editor/video/motion';
-import type {VideoLibraryCard} from '../editor/video/library-drop';
+import {libraryCatalogKey,type VideoLibraryCard} from '../editor/video/library-drop';
+import {VIDEO_EFFECT_VARIANTS} from '../editor/video/effect-variants';
 import type {StartVideoCardDrag} from './useVideoLibraryDrag';
 import VideoCaptionPanel from './VideoCaptionPanel';
+import StudioSelect from './StudioSelect';
 import VideoAdjustmentPanel from './VideoAdjustmentPanel';
 import VideoGradePanel from './VideoGradePanel';
 import VideoUserPresets from './VideoUserPresets';
@@ -29,6 +31,8 @@ import type {UserVideoPreset} from '../editor/video/user-presets';
 import VideoMediaThumbnail from './VideoMediaThumbnail';
 import VideoSourceViewer from './VideoSourceViewer';
 import {VIDEO_SHAPES,drawVideoShape} from '../editor/video/graphics';
+import VideoEffectVariantThumbnail,{VariantPreviewQueue} from './VideoEffectVariantThumbnail';
+import './VideoEffectVariants.css';
 export function VideoTransitionGlyph(){
   return <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
     <path d="M3 5v14l9-7zm18 0v14l-9-7z" strokeLinejoin="round"/>
@@ -55,6 +59,8 @@ type Props={project:VideoProject;timeline:VideoTimeline;sources:Record<string,st
  onAudition:(card?:VideoLibraryCard,name?:string)=>void;
  onImportFolder?:()=>void;onBatchRelink?:()=>void;onVoiceover:()=>void;onFitMusic?:()=>void;
  onImportLocal?:(entry:LocalMediaEntry)=>void;onOpenSequence?:(id:string)=>void;onOpenCompound?:(id:string)=>void;
+ captionRange?:{start:number;end:number};onCaptionReplay?:(start:number,end:number)=>void;onCancelJob?:(id:string)=>void;onTranscript?:(trackId?:string)=>void;
+ onCollectMedia?:(ids:readonly string[])=>void;onRemoveProxy?:(asset:VideoAsset)=>void;
  enqueue?:(name:string,task:VideoJobTask)=>string;
 };
 export const videoThumbnail=(group:string,id:string)=>`${VIDEO_LIBRARY_ROOT}thumbnails/${group}/${id.replace(/[^a-z0-9_-]/gi,'_')}.webp`;
@@ -82,22 +88,25 @@ function GraphicThumbnail({shape}:{shape:typeof VIDEO_SHAPES[number]['shape']}){
    ctx.translate(88,58);drawVideoShape(ctx,shape,176,116,1.9);}},[shape]);
  return <canvas ref={canvas} width={176} height={116} style={{width:'100%',height:'100%',objectFit:'cover'}}/>;
 }
-const CatalogCard=memo(function CatalogCard({name,image,motion,description,disabled,card,onDrag,onClick,onAudition,children,badge,applied}:{
+const CatalogCard=memo(function CatalogCard({name,image,motion,description,disabled,card,onDrag,onClick,onAudition,children,badge,applied,browse}:{
   name:string;image?:string;motion?:string;description?:string;disabled?:boolean;card?:VideoLibraryCard;badge?:string;applied?:boolean;
-  onDrag:StartVideoCardDrag;onClick:()=>void;onAudition?:Props['onAudition'];children?:ReactNode;
+  onDrag:StartVideoCardDrag;onClick:()=>void;onAudition?:Props['onAudition'];children?:ReactNode;browse?:boolean;
 }){
  const audition=()=>{if(!disabled&&card)onAudition?.(card,name);};
  const [showMotion,setShowMotion]=useState(false);
  const {pinned}=useContext(CatalogContext);
- const identity=card&&'id' in card&&['effect','filter','transition','text','sticker'].includes(card.kind)?card.kind+':'+card.id:undefined;
- const control=<button type="button" className={`hv-catalog-card${card?' hv-draggable-card':''}${applied?' is-applied':''}`} aria-disabled={disabled||undefined}
-   data-hint={description??`Add ${name}`} aria-label={`Add ${name}`}
+ const identity=card&&libraryCatalogKey(card);
+ const control=<button type="button" className={`hv-catalog-card${card&&!browse?' hv-draggable-card':''}${applied?' is-applied':''}`}
+   aria-disabled={disabled||undefined} data-effect-family={browse&&card?.kind==='effect'?card.id:undefined}
+   data-hint={description??`Add ${name}`} aria-label={browse?`Browse ${name} variations`:`Add ${name}`}
    onPointerEnter={event=>{if(!event.buttons&&event.pointerType==='mouse'){if(motion)setShowMotion(true);audition();}}}
    onPointerLeave={()=>{setShowMotion(false);onAudition?.();}} onFocus={event=>{if(event.currentTarget.matches(':focus-visible')){if(motion)setShowMotion(true);audition();}}}
-   onBlur={()=>{setShowMotion(false);onAudition?.();}} onPointerDown={event=>{onAudition?.();if(card)onDrag(event,card,name);}}
-   onClick={()=>{onAudition?.();if(!disabled){onClick();if(identity)noteCatalogUse(identity);}}}>
-   <span className="hv-card-image">{image?<img src={showMotion&&motion?motion:image} alt="" loading="lazy" draggable={false}/>:children}
-     {badge&&<span className="hv-card-context">{badge}</span>}<span className="hv-card-add"><Add fontSize="small"/></span></span><span className="hv-card-name">{name}</span></button>;
+   onBlur={()=>{setShowMotion(false);onAudition?.();}} onPointerDown={event=>{onAudition?.();if(card&&!browse)onDrag(event,card,name);}}
+   onClick={()=>{onAudition?.();if(!disabled){onClick();if(identity&&!browse)noteCatalogUse(identity);}}}>
+   <span className="hv-card-image">{image?<><img src={image} alt="" loading="lazy" draggable={false}/>
+     {showMotion&&motion&&<img key={motion} className="hv-card-motion" src={motion} alt="" draggable={false}
+       onLoad={event=>event.currentTarget.classList.add('is-ready')}/> }</>:children}
+     {badge&&<span className="hv-card-context">{badge}</span>}<span className="hv-card-add">{browse?<ChevronRight fontSize="small"/>:<Add fontSize="small"/>}</span></span><span className="hv-card-name">{name}</span></button>;
  return identity?<span className="hv-catalog-pinnable">{control}<button type="button" className="hv-catalog-pin"
    aria-label={(pinned.includes(identity)?'Unpin ':'Pin ')+name} aria-pressed={pinned.includes(identity)}
    onClick={()=>toggleCatalogPin(identity)}>{pinned.includes(identity)?'★':'☆'}</button></span>:control;
@@ -105,13 +114,32 @@ const CatalogCard=memo(function CatalogCard({name,image,motion,description,disab
 export default function VideoLibraryPane(props:Props){
  const reducedMotion=useReducedMotion();
  const [tab,setTab]=useState<Tab>('media'),[category,setCategory]=useState('All'),[query,setQuery]=useState('');
+ const [family,setFamily]=useState<VideoEffect['kind']>();
+ const scroll=useRef<HTMLDivElement>(null),back=useRef<HTMLButtonElement>(null);
+ const returnTo=useRef<{kind:VideoEffect['kind'];top:number}|undefined>(undefined);
+ const previews=useMemo(()=>family?new VariantPreviewQueue():undefined,[family]);
+ useEffect(()=>()=>previews?.close(),[previews]);
+ function showFamily(kind:VideoEffect['kind']){
+   props.onAudition();
+   returnTo.current={kind,top:scroll.current?.scrollTop??0};
+   setFamily(kind);
+ }
+ function closeFamily(){props.onAudition();setFamily(undefined);}
+ function restoreEffectFocus(){
+   if(family){if(scroll.current)scroll.current.scrollTop=0;back.current?.focus();return;}
+   if(!returnTo.current)return;
+   const {kind,top}=returnTo.current;returnTo.current=undefined;
+   if(scroll.current)scroll.current.scrollTop=top;
+   scroll.current?.querySelector<HTMLButtonElement>(`[data-effect-family="${CSS.escape(kind)}"]`)?.focus({preventScroll:true});
+ }
  const [libraryMenu,setLibraryMenu]=useState<HTMLElement|null>(null);
  const [catalog,setCatalog]=useState(readCatalogPreferences),[catalogView,setCatalogView]=useState<'all'|'pinned'|'recent'>('all');
  useEffect(()=>{const refresh=()=>setCatalog(readCatalogPreferences());window.addEventListener(catalogChanged,refresh);
    return()=>window.removeEventListener(catalogChanged,refresh);},[]);
  const [liveAudition,setLiveAudition]=useState(false);
  const audition=liveAudition&&!props.playing?props.onAudition:undefined;
- const [bin, setBin] = useState('');
+ const [bin, setBin] = useState<string|null>(null);
+ const [pickedMedia,setPickedMedia]=useState<string[]>([]),[newBin,setNewBin]=useState('');
  const [mediaView,setMediaView]=useState<typeof MEDIA_VIEWS[number]>('Project Media');
  const [mediaLayout,setMediaLayout]=useState<'grid'|'list'>('list'),[sort,setSort]=useState('added');
  const [localMedia,setLocalMedia]=useState(readLocalMedia);
@@ -121,7 +149,7 @@ export default function VideoLibraryPane(props:Props){
  const bins = useMemo(() => [...new Set(props.timeline.assets.flatMap(asset => asset.bin ? [asset.bin] : []))].sort(), [props.timeline.assets]);
  const used=useMemo(()=>new Set(props.timeline.assets.filter(asset=>sceneUsesAsset(props.timeline,asset.id)).map(asset=>asset.id)),[props.timeline]);
  const media=props.timeline.assets.filter(asset=>{
-   if(asset.sticker||bin&&asset.bin!==bin||mediaView==='Used in Timeline'&&!used.has(asset.id))return false;
+   if(asset.sticker||bin!==null&&(asset.bin??'')!==bin||mediaView==='Used in Timeline'&&!used.has(asset.id))return false;
    const group=asset.kind==='image'?'Images':asset.kind==='video'?'Video':'Audio';
    return (category==='Favourites'?asset.favorite:category==='All'||category===group)
      &&[asset.name,asset.bin,...asset.tags??[]].some(value=>value?.toLowerCase().includes(query.toLowerCase()));
@@ -137,7 +165,7 @@ export default function VideoLibraryPane(props:Props){
   tab==='effects'?effectCategories:tab==='filters'?unique(VIDEO_FILTERS.map(f=>f.category)):
   tab==='transitions'?unique(AUTHORED_TRANSITIONS.filter(item=>item.group===transitionGroup).map(item=>item.family)):tab==='templates'?unique(VIDEO_COMPOSITIONS.map(t=>t.category)):
   tab==='animation'?['All','In','Out','Loop']:[];
- function selectTab(value:Tab){props.onAudition();setTab(value);setCategory('All');setQuery('');}
+ function selectTab(value:Tab){props.onAudition();setFamily(undefined);returnTo.current=undefined;setTab(value);setCategory('All');setQuery('');}
  return <CatalogContext.Provider value={catalog}><aside className="hv-library hv-card hv-studio-library" data-tab={tab} aria-label="Video asset library">
   <div className="hv-library-tabbar">
    <nav className="hv-library-tabs hv-expanded-library-tabs" aria-label="Video library tabs">{primaryTabs.map(([id,label,Icon])=><button key={id} className={tab===id?'is-active':''} aria-pressed={tab===id} data-hint={label} onClick={()=>selectTab(id)}><Icon/><span>{label}</span></button>)}</nav>
@@ -171,28 +199,53 @@ export default function VideoLibraryPane(props:Props){
       {MEDIA_VIEWS.map(name=><button type="button" key={name} aria-pressed={mediaView===name}
         onClick={()=>{setMediaView(name);setSourceId(undefined);setCategory('All');}}>{name}</button>)}
     </nav>}
-    {!!categories.length&&(tab!=='media'||mediaView==='Project Media'||mediaView==='Used in Timeline')&&<nav className="hv-category-rail" aria-label={`${tab} categories`}>{categories.map(name=>
+    {!family&&!!categories.length&&(tab!=='media'||mediaView==='Project Media'||mediaView==='Used in Timeline')&&<nav className="hv-category-rail" aria-label={`${tab} categories`}>{categories.map(name=>
       <button className={category===name?'is-active':''} aria-pressed={category===name} key={name} onClick={()=>setCategory(name)}>{name}</button>)}</nav>}
     {['adjustment','color'].includes(tab)&&!visual&&<p className="hv-selection-hint">Select an unlocked visual clip on the timeline to apply {tab}.</p>}
-    <motion.div key={tab} className="hv-library-scroll" initial={reducedMotion?false:{opacity:0,y:7}}
+    <motion.div key={tab} className="hv-library-scroll" ref={scroll} initial={reducedMotion?false:{opacity:0,y:7}}
       animate={{opacity:1,y:0}} transition={{duration:reducedMotion?0:.2,ease:"easeOut"}}>
      {tab==='media'&&(mediaView==='Project Media'||mediaView==='Used in Timeline')&&<>
        <div className="hv-inline-actions hv-media-actions">
          {props.onImportFolder&&<button disabled={props.busy} onClick={props.onImportFolder}>Import folder</button>}
          {props.onBatchRelink&&Object.keys(props.offline).length>0&&<button disabled={props.busy} onClick={props.onBatchRelink}>Relink folder</button>}
        </div>
-       <div className="hv-tool-panel hv-media-tools hv-media-display"><label className="hv-field">Bin<select value={bin} onChange={event=>setBin(event.target.value)}>
-         <option value="">All bins</option>{bins.map(name=><option key={name}>{name}</option>)}
-       </select></label><label className="hv-field">Sort<select value={sort} onChange={event=>setSort(event.target.value)}>
-         <option value="added">Added order</option><option value="name">Name</option><option value="duration">Duration</option></select></label>
+       {!!Object.keys(props.offline).length&&<details className="hv-tool-panel">
+         <summary>Missing originals · {Object.keys(props.offline).length}</summary>
+         {props.timeline.assets.filter(asset=>props.offline[asset.id]).map(asset=><div className="hv-inline-actions" key={asset.id}>
+           <span>{asset.name}</span><button onClick={()=>props.onRelink(asset)}>Relink</button>
+         </div>)}
+       </details>}
+       <div className="hv-tool-panel hv-media-tools hv-media-display"><div className="hv-field">Bin<StudioSelect label="Media bin" value={bin===null?'':`bin:${bin}`}
+         onChange={value=>setBin(value?value.slice(4):null)} options={[{value:'',label:'All bins'},{value:'bin:',label:'Unfiled'},...bins.map(name=>({value:`bin:${name}`,label:name}))]}/></div>
+         <div className="hv-field">Sort<StudioSelect label="Sort media" value={sort} onChange={setSort} options={[{value:'added',label:'Added order'},
+           {value:'name',label:'Name'},{value:'duration',label:'Duration'}]}/></div>
          <button type="button" onClick={()=>setMediaLayout(value=>value==='grid'?'list':'grid')}>{mediaLayout==='grid'?'List':'Grid'}</button></div>
+       <div className="hv-inline-actions hv-media-actions" aria-label="Media bins">
+         <button type="button" data-video-bin="" aria-pressed={bin===''} onClick={()=>setBin('')} data-hint="Drop media here to remove its bin">Unfiled</button>
+         {bins.map(name=><button type="button" key={name} data-video-bin={name} aria-pressed={bin===name}
+           data-hint={`Drop media into ${name}`} onClick={()=>setBin(name)}>{name}</button>)}
+       </div>
+       {pickedMedia.length>0&&<div className="hv-tool-panel">
+         <label className="hv-field">Bin name<input list="hv-media-bins" maxLength={80} value={newBin} onChange={event=>setNewBin(event.target.value)}/></label>
+         <datalist id="hv-media-bins">{bins.map(name=><option key={name} value={name}/>)}</datalist>
+         <div className="hv-inline-actions"><button onClick={()=>{
+           const name=newBin.trim();const selected=new Set(pickedMedia);
+           props.onTimeline({...props.timeline,assets:props.timeline.assets.map(asset=>selected.has(asset.id)?{...asset,bin:name||undefined}:asset)});
+           setBin(name);setPickedMedia([]);
+         }}>Move {pickedMedia.length} to bin</button>
+         {props.onCollectMedia&&<button disabled={props.busy} onClick={()=>props.onCollectMedia?.(pickedMedia)}>Collect with selected media</button>}
+         <button onClick={()=>setPickedMedia([])}>Clear selection</button></div>
+       </div>}
        <div className={`hv-catalog-grid hv-media-grid${mediaLayout==='list'?' is-list':''}`}>{media.map(asset=><div className="hv-project-media" key={asset.id}>
       <CatalogCard name={asset.name} disabled={!!props.offline[asset.id]} card={props.offline[asset.id]?undefined:{kind:'asset',id:asset.id}}
         onDrag={props.onCardDrag} description={`Drag ${asset.name} to the timeline, or click to insert at the playhead`} onClick={()=>props.onInsert(asset)}><VideoMediaThumbnail asset={asset} url={props.sources[asset.id]}/><span className="hv-media-duration">{asset.animated?'GIF':asset.kind==='image'?'Image':mm(asset.duration)}</span>
         {used.has(asset.id)&&<span className="hv-media-used">Added</span>}</CatalogCard>
-      <div className="hv-media-actions"><button aria-label={`${asset.favorite?'Unfavourite':'Favourite'} ${asset.name}`} aria-pressed={!!asset.favorite}
+      <div className="hv-media-actions"><input type="checkbox" aria-label={`Select ${asset.name} for organization`} checked={pickedMedia.includes(asset.id)}
+        onChange={event=>setPickedMedia(items=>event.target.checked?[...items,asset.id]:items.filter(id=>id!==asset.id))}/>
+        <button aria-label={`${asset.favorite?'Unfavourite':'Favourite'} ${asset.name}`} aria-pressed={!!asset.favorite}
         onClick={()=>props.onTimeline({...props.timeline,assets:props.timeline.assets.map(item=>item.id===asset.id?{...item,favorite:!item.favorite}:item)})}>{asset.favorite?'★':'☆'}</button>
        <button data-hint={props.offline[asset.id]?'Offline source':'Open source viewer'} onClick={()=>setSourceId(asset.id)}>Source</button><button aria-label={`Relink ${asset.name}`} onClick={()=>props.onRelink(asset)}>Relink</button>
+       {props.proxyIds.has(asset.id)&&props.onRemoveProxy&&<button onClick={()=>props.onRemoveProxy?.(asset)}>Remove proxy</button>}
        {!asset.libraryId&&!asset.path.startsWith('browser:')&&<button aria-label={`Keep ${asset.name} in Local Library`}
          aria-pressed={localMedia.some(item=>item.path===asset.path)} onClick={()=>{try{setLocalMedia(toggleLocalMedia(asset));}catch(error){props.onError(String(error));}}}>Keep</button>}
        <button aria-label={`Remove ${asset.name} from library`} onClick={()=>props.onRemoveAsset(asset)}>×</button></div>
@@ -228,19 +281,49 @@ export default function VideoLibraryPane(props:Props){
      </div></>}
      {tab==='stickers'&&<><p className="hv-library-section">ORIGINAL STICKERS · PNG / GIF / JPG / BMP / TGA IMPORT</p><div className="hv-catalog-grid hv-sticker-grid">{category!=='Imported'&&STICKERS.filter(s=>chosen(s.name,s.category,'sticker:'+s.id)).map(sticker=><CatalogCard key={sticker.id} name={sticker.name} card={{kind:'sticker',id:sticker.id}} onDrag={props.onCardDrag} onClick={()=>props.onSticker(sticker)}><span className="hv-sticker-sprite" style={{backgroundPosition:`${sticker.crop.x/(1-sticker.crop.width)*100}% ${sticker.crop.y/(1-sticker.crop.height)*100}%`}}/></CatalogCard>)}
        {catalogView==='all'&&(category==='All'||category==='Imported')&&props.timeline.assets.filter(a=>a.sticker&&a.name.toLowerCase().includes(query.toLowerCase())).map(a=><CatalogCard key={a.id} name={a.name} disabled={!!props.offline[a.id]} card={props.offline[a.id]?undefined:{kind:'asset',id:a.id}} onDrag={props.onCardDrag} onClick={()=>props.onInsert(a)}><VideoMediaThumbnail asset={a} url={props.sources[a.id]}/></CatalogCard>)}</div><p className="hv-license-note">Original sticker artwork · CC0. Animated GIFs keep their timing on the timeline.</p></>}
-     {tab==='effects'&&<div className="hv-catalog-grid" aria-label={`${VIDEO_EFFECT_CATALOG.length} Huelith effects`}>{featuredEffects.filter(e=>chosen((VIDEO_LIBRARY_EFFECT_NAMES[e.kind]??e.label)+' '+e.label,effectCategory(e.kind,e.group),'effect:'+e.kind)).map(e=><CatalogCard key={e.kind} name={VIDEO_LIBRARY_EFFECT_NAMES[e.kind]??e.label} image={videoThumbnail('effects',e.kind)} onAudition={audition}
-       motion={(VIDEO_TEMPORAL_KINDS.has(e.kind)||VIDEO_TIME_VARYING_KINDS.has(e.kind))?videoThumbnail('animated/effects',e.kind):undefined}
-       badge={e.temporal?'Motion demo':VIDEO_PREVIEW_ALPHA_KINDS.has(e.kind)?'Cutout demo':VIDEO_PREVIEW_BRIGHT_KINDS.has(e.kind)?'Bright areas':undefined}
-       description={e.temporal?'Uses earlier frames in this clip':e.kind==='backdrop'?'Fills transparent areas. Use a cutout, mask, or transparent clip to reveal the backdrop.':VIDEO_PREVIEW_ALPHA_KINDS.has(e.kind)?'Demo rendered on a subject with transparent edges':VIDEO_PREVIEW_BRIGHT_KINDS.has(e.kind)?'Preview rendered on bright footage':e.kind==='atelier_4_7'?'Position the emitters with Center X, Center Y, Eye tilt, and Separation in the Inspector.':undefined}
-       applied={effects.some(effect=>effect.enabled&&effect.kind===e.kind)} disabled={!visual} card={{kind:'effect',id:e.kind}} onDrag={props.onCardDrag} onClick={()=>props.onClipCard({kind:'effect',id:e.kind})}/>)}</div>}
+     {tab==='effects'&&<AnimatePresence mode="wait" initial={false}>
+       <motion.div key={family??'families'} initial={reducedMotion?false:{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}
+         transition={{duration:reducedMotion?0:.14}} onAnimationComplete={target=>{
+           if(typeof target==='object'&&'opacity' in target&&target.opacity===1)restoreEffectFocus();
+         }}
+         onKeyDown={event=>{if(family&&event.key==='Escape'){event.preventDefault();event.stopPropagation();closeFamily();}}}>
+       {family&&previews?<section aria-label="Effect variations">
+         <header className="hv-effect-variant-header">
+           <button ref={back} type="button" onClick={closeFamily}>← All effects</button>
+           <strong>{VIDEO_LIBRARY_EFFECT_NAMES[family]??featuredEffects.find(effect=>effect.kind===family)?.label}</strong>
+           <small>Preview or drag a look onto a clip. All settings are editable.</small>
+         </header>
+         {catalogView!=='all'&&!catalog[catalogView].some(key=>key.startsWith(`effect:${family}:`))&&
+           <p className="hv-selection-hint">No {catalogView==='pinned'?'pinned':'recent'} variations yet. <button onClick={()=>setCatalogView('all')}>Browse all looks</button></p>}
+         <div className="hv-catalog-grid">{VIDEO_EFFECT_VARIANTS.filter(look=>catalogView==='all'||
+           catalog[catalogView].includes(`effect:${family}:${look.id}`)).map(look=>{
+           const card:VideoLibraryCard={kind:'effect',id:family,variation:look.id};
+           return <CatalogCard key={look.id} name={look.name} description={look.description} onAudition={audition}
+             disabled={!visual} card={card} onDrag={props.onCardDrag} onClick={()=>props.onClipCard(card)}>
+             <VideoEffectVariantThumbnail kind={family} variation={look.id} schedule={previews}/>
+           </CatalogCard>;
+         })}</div>
+       </section>:<div className="hv-catalog-grid" aria-label={`${VIDEO_EFFECT_CATALOG.length} Huelith effects`}>
+         {featuredEffects.filter(e=>(category==='All'||category===effectCategory(e.kind,e.group))&&
+           `${VIDEO_LIBRARY_EFFECT_NAMES[e.kind]??''} ${e.label}`.toLowerCase().includes(query.toLowerCase())&&
+           (catalogView==='all'||catalog[catalogView].some(key=>key===`effect:${e.kind}`||key.startsWith(`effect:${e.kind}:`))))
+           .map(e=><CatalogCard key={e.kind} name={VIDEO_LIBRARY_EFFECT_NAMES[e.kind]??e.label} image={videoThumbnail('effects',e.kind)}
+             motion={!reducedMotion&&(VIDEO_TEMPORAL_KINDS.has(e.kind)||VIDEO_TIME_VARYING_KINDS.has(e.kind))?videoThumbnail('animated/effects',e.kind):undefined}
+             badge={`${VIDEO_EFFECT_VARIANTS.length-1} looks`} browse applied={effects.some(effect=>effect.enabled&&effect.kind===e.kind)}
+             card={{kind:'effect',id:e.kind}} onDrag={props.onCardDrag} onClick={()=>showFamily(e.kind)}/>)}
+       </div>}
+       </motion.div>
+     </AnimatePresence>}
      {tab==='filters'&&<><p className="hv-library-section">COLOR FILTERS · {VIDEO_FILTERS.length} LOOKS</p><div className="hv-catalog-grid">{VIDEO_FILTERS.filter(f=>chosen(f.name,f.category,'filter:'+f.id)).map(f=><CatalogCard key={f.id} name={f.name} image={videoThumbnail('filters',f.id)} onAudition={audition} description={f.description} disabled={!visual} card={{kind:'filter',id:f.id}} onDrag={props.onCardDrag} onClick={()=>props.onClipCard({kind:'filter',id:f.id})}/>)}</div></>}
      {tab==='transitions'&&<div className="hv-catalog-grid" aria-label={transitionGroup+' transition presets'}>
        {AUTHORED_TRANSITIONS.filter(item=>item.group===transitionGroup&&chosen(item.name,item.family,'transition:'+item.id)).map(item=>
-         <CatalogCard key={item.id} name={item.name} image={videoThumbnail('transitions',item.id)} motion={videoThumbnail('animated/transitions',item.id)}
+         <CatalogCard key={item.id} name={item.name} image={videoThumbnail('transitions',item.id)} motion={reducedMotion?undefined:videoThumbnail('animated/transitions',item.id)}
            description={item.name+' · '+(item.group==='Combo'?'At a cut or split point':item.group==='Fade In'?'Clip start':'Clip end')}
            onAudition={audition} disabled={!visual||props.selected?.adjustment} card={{kind:'transition',id:item.id}}
            onDrag={props.onCardDrag} onClick={()=>props.onClipCard({kind:'transition',id:item.id})}/>)}</div>}
      <div hidden={tab!=='captions'}><VideoCaptionPanel key={props.sceneKey} timeline={props.timeline} head={props.head}
+       fps={props.project.fps} selectedId={props.selected?.id} range={props.captionRange}
+       onReplay={props.onCaptionReplay} onCancelJob={props.onCancelJob} onTranscript={props.onTranscript}
        onChange={props.onTimeline} onSeek={props.onSeek} onError={props.onError} enqueue={props.enqueue}
        dictionary={props.project.captionDictionary} onDictionary={captionDictionary=>props.onProject({captionDictionary})}/></div>
      {tab==='adjustment'&&<VideoAdjustmentPanel effects={effects} disabled={!visual} onChange={props.onEffects} onCommit={props.onCommit}/>}
@@ -248,6 +331,7 @@ export default function VideoLibraryPane(props:Props){
        onChange={(grade,preview)=>props.onClip({grade},preview)} onCommit={props.onCommit} onBypass={props.onGradeBypass}
        onFrame={props.onGradeFrame} onError={props.onError}/>}
      {tab==='animation'&&<div className="hv-tool-panel"><h3>Clip animation</h3><p>Motion presets create editable position, scale, rotation and opacity keys.</p><div className="hv-catalog-grid">{MOTION_PRESETS.filter(p=>chosen(p.name,p.group)).map(p=><CatalogCard key={p.id} name={p.name} image={videoThumbnail('motion',p.id)}
+        motion={reducedMotion?undefined:videoThumbnail('animated/motion',p.id)}
         disabled={!visual||props.selected?.adjustment} card={{kind:'motion',id:p.id}} onDrag={props.onCardDrag} onClick={()=>props.onClipCard({kind:'motion',id:p.id})}/>)}</div><button disabled={!visual||!props.selected?.keyframes?.length} onClick={()=>props.onClip({keyframes:[]})}>Clear clip animation</button></div>}
      {tab==='templates'&&<>
        <VideoUserPresets key={props.sceneKey} timeline={props.timeline} selectedIds={props.selectedIds} clip={props.selected} locked={props.locked} onApply={props.onUserPreset} onCardDrag={props.onCardDrag}/>

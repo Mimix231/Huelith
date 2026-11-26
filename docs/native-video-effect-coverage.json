@@ -1,10 +1,15 @@
 {
   "schema": 1,
-  "backend": "Native Rust CPU compositor",
+  "backend": "Native wgpu composition, reference pixel effects and Media Foundation",
   "gpuResident": false,
-  "catalogCount": 230,
-  "supportedCount": 14,
-  "missingCount": 216,
+  "gpuComposition": true,
+  "sourceReadback": true,
+  "encoderReadback": true,
+  "visibleEffects": 228,
+  "visibleFilters": 270,
+  "catalogCount": 229,
+  "supportedCount": 16,
+  "missingCount": 213,
   "implemented": [
     "brightness",
     "contrast",
@@ -19,7 +24,9 @@
     "pixelate",
     "boxblur",
     "posterize",
-    "solarize"
+    "solarize",
+    "sig_0",
+    "vignette"
   ],
   "missing": [
     "animecel",
@@ -156,7 +163,6 @@
     "comicink",
     "crt",
     "curves",
-    "cutout",
     "denoise",
     "dither",
     "duotone",
@@ -194,7 +200,6 @@
     "shadow",
     "shadows",
     "sharpen",
-    "sig_0",
     "sig_1",
     "sig_10",
     "sig_11",
@@ -233,7 +238,6 @@
     "video-rolling-shutter",
     "video-temporal-echo",
     "video-whip-pan-smear",
-    "vignette",
     "watercolor",
     "wave",
     "whites",
@@ -241,7 +245,8 @@
   ],
   "notes": [
     "Registry coverage is not proof of visual parity.",
-    "Native GPU-resident rendering is not yet implemented.",
-    "Unimplemented timeline operations must not be silently skipped."
+    "Retained native GPU composition handles verified scene operations. Decode and encoder transfers still include CPU pixels; the complete path is not zero copy.",
+    "Other known effects use the same authoring processors through the compatibility frame stream, with bounded workers and queues.",
+    "Unknown timeline operations must not be silently skipped."
   ]
 }

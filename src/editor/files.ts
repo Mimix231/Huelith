@@ -1,3 +1,4 @@
+import { isMusicProject, type MusicProject } from './music/project';
 import { isDocument, makeRaster, type Document } from './types';
 import { migrateLegacyEffects } from './effect-migration';
 import { documentToSVG } from './svg';
@@ -200,7 +201,7 @@ export async function openProject(): Promise<boolean> {
 
 
 /** Unified .huelith projects are discriminated by validated document contents, not filename. */
-export async function openCreativeProject(): Promise<{ kind: 'image' | 'animation' | 'video'; video?: VideoProject; path?: string } | null> {
+export async function openCreativeProject(): Promise<{ kind: 'image' | 'animation' | 'video' | 'music'; video?: VideoProject; music?: MusicProject; path?: string } | null> {
   let value: unknown;
   let path: string | undefined;
   if (isDesktop()) {
@@ -220,7 +221,11 @@ export async function openCreativeProject(): Promise<{ kind: 'image' | 'animatio
     await recordRecentProject(value, path).catch(console.warn);
     return { kind: 'video', video: value, path };
   }
-  if (!isDocument(value)) throw new Error('Unsupported project file. Choose a Huelith image, animation, or video project.');
+  if (isMusicProject(value)) {
+    await recordRecentProject(value, path).catch(console.warn);
+    return { kind: 'music', music: value, path };
+  }
+  if (!isDocument(value)) throw new Error('Unsupported project file. Choose a Huelith image, animation, video, or music project.');
   const doc = migrateLegacyEffects(value);
   const existing = path && useEditor.getState().tabs.find(tab => tab.path === path);
   if (existing) useEditor.getState().activate(existing.doc.id);

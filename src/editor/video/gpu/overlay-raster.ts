@@ -4,6 +4,7 @@
  * This uses Huelith's reference text/shape renderer to preserve typography.
  */
 import {createSurface} from '../../canvas-surface';
+import {fontCssFamily} from '../../fonts';
 import {drawVideoShape} from '../graphics';
 import {drawVideoText} from '../text-renderer';
 import type {GpuFrameGraph,GpuSourceLayer} from './render-graph';
@@ -22,10 +23,19 @@ export class GpuOverlayRasterCache {
   private worker=new OverlayWorkerClient();
   private pending=new Map<string,Promise<HTMLCanvasElement>>();
   private generation=0;
+  private lookahead=new WeakMap<VideoRenderContract['timeline'],{
+    titles:Set<string>;clips:VideoRenderContract['timeline']['clips'];
+  }>();
 
   private signature(layer:GpuSourceLayer,graph:GpuFrameGraph,designWidth:number){
+    const caption=layer.clip.caption;
+    const words=caption?.highlight&&caption.words;
+    const active=words?words.findIndex(word=>layer.localTime>=word.start&&layer.localTime<word.end):-1;
     return JSON.stringify([layer.kind,layer.kind==='text'?layer.clip.title:layer.clip.shape,
-      layer.kind==='text'?layer.clip.textStyle:null,graph.width,graph.height,designWidth]);
+      layer.kind==='text'?layer.clip.textStyle:null,
+      layer.kind==='text'?fontCssFamily(layer.clip.textStyle?.fontFamily??'Segoe UI'):null,
+      active<0?null:[caption?.highlight,active,words&&words.map(word=>word.text)],
+      graph.width,graph.height,designWidth]);
   }
 
   async getProcessed(layer:GpuSourceLayer,graph:GpuFrameGraph,designWidth:number,signal?:AbortSignal){
@@ -59,10 +69,19 @@ export class GpuOverlayRasterCache {
 
   prepareUpcoming(contract:VideoRenderContract,time:number){
     if(this.pending.size>=3)return;
-    const titles=new Set(contract.timeline.tracks.filter(t=>t.kind==='title'&&!t.muted).map(t=>t.id));
-    const upcoming=contract.timeline.clips.filter(c=>(titles.has(c.trackId)||c.shape)&&c.start>time&&c.start<=time+3)
-      .sort((a,b)=>a.start-b.start).slice(0,2);
-    for(const clip of upcoming){
+    let index=this.lookahead.get(contract.timeline);
+    if(!index){
+      const titles=new Set(contract.timeline.tracks.filter(t=>t.kind==='title'&&!t.muted).map(t=>t.id));
+      index={titles,clips:contract.timeline.clips.filter(c=>titles.has(c.trackId)||c.shape)
+        .sort((a,b)=>a.start-b.start)};
+      this.lookahead.set(contract.timeline,index);
+    }
+    const candidates=index.clips;
+    let low=0,high=candidates.length;
+    while(low<high){const middle=(low+high)>>>1;
+      if(candidates[middle].start<=time)low=middle+1;else high=middle;}
+    for(let i=low,warmed=0;i<candidates.length&&candidates[i].start<=time+3&&warmed<2;i++,warmed++){
+      const clip=candidates[i];
       const at=clip.start+Math.min(clip.duration/2,1/contract.fps);
       const graph=gpuFrameGraph({...contract,timeline:{...contract.timeline,clips:[clip]}},at);
       const layer=graph?.layers.find(l=>l.id===clip.id&&l.kind!=='media');
@@ -75,9 +94,11 @@ export class GpuOverlayRasterCache {
     // Intentionally excludes transforms and opacity: their changes are
     // represented by shader uniforms, so the glyph/shape texture is reused.
     const signature=this.signature(layer,graph,designWidth);
-    const old=this.entries.get(layer.id);
-    if(old?.signature===signature){
-      this.entries.delete(layer.id);this.entries.set(layer.id,old);
+    // Static text/shape content survives a split: the new clip ID does not
+    // make its actual glyph/vector pixels different.
+    const old=this.entries.get(signature);
+    if(old){
+      this.entries.delete(signature);this.entries.set(signature,old);
       return old.surface;
     }
     const surface=createSurface();surface.width=graph.width;surface.height=graph.height;
@@ -87,9 +108,9 @@ export class GpuOverlayRasterCache {
     if(layer.kind==='shape'&&layer.clip.shape){
       drawVideoShape(ctx,layer.clip.shape,graph.width,graph.height,1);
     }else if(layer.kind==='text'){
-      drawVideoText(ctx,{...layer.clip,scale:1},graph.width,graph.height,designWidth,0);
+      drawVideoText(ctx,{...layer.clip,scale:1},graph.width,graph.height,designWidth,layer.localTime);
     }
-    this.entries.delete(layer.id);this.entries.set(layer.id,{signature,surface});
+    this.entries.set(signature,{signature,surface});
     let bytes=[...this.entries.values()].reduce((total,e)=>total+e.surface.width*e.surface.height*4,0);
     while(this.entries.size>MAX_OVERLAYS||bytes>RAW_BUDGET){
       const oldest=this.entries.keys().next().value;
@@ -99,5 +120,5 @@ export class GpuOverlayRasterCache {
     }
     return surface;
   }
-  clear():void{this.generation++;this.worker.close();this.pending.clear();this.entries.clear();this.processed.clear();}
+  clear():void{this.generation++;this.worker.close();this.pending.clear();this.entries.clear();this.processed.clear();this.lookahead=new WeakMap();}
 }

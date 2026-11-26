@@ -70,15 +70,23 @@ test('unsupported mask shapes, animated feather, graded footage and transitions 
   }
 });
 
-test('GPU color filters keep strength keys and frame rate, while resampled nonlinear transforms retain reference processing',()=>{
+test('GPU color filters keep strength keys and apply before resampling a transformed clip',()=>{
   const effect={id:'look',kind:'video-filter',enabled:true,amount:73,parameters:{lookId:'food-plum-pudding'},
     keyframes:[{time:0,parameter:'amount',value:0},{time:1,parameter:'amount',value:73}]};
   const filtered={...clip,effects:[effect]};
   const contract={...plan([filtered]),fps:24};
   assert.equal(gpu.gpuFrameGraph(contract,.5).fps,24);
   assert.equal(gpu.gpuColorFilter(filtered),effect);
-  for(const edit of [{scale:1.2},{rotation:15},{x:1/3840},{effects:[effect,{kind:'glow',enabled:true}]},
-    {effects:[{...effect,mask:{shape:'ellipse'}}]}]){
+  for(const edit of [{scale:1.2},{rotation:15},{x:1/3840}]){
+    const layer=gpu.gpuFrameGraph(plan([{...filtered,...edit}]),.5).layers[0];
+    const geometry=gpu.gpuLayerGeometry(layer,1920,1080,1920,1080);
+    const pass=gpu.gpuFilterPass(layer,geometry,1920,1080);
+    assert.deepEqual(pass.source.positionScale,[0,0,1,1]);
+    assert.deepEqual(pass.source.rotationOpacity,[1,0,1,16/9]);
+    assert.deepEqual(pass.output.positionScale,geometry.positionScale);
+    assert.deepEqual(pass.output.rotationOpacity,geometry.rotationOpacity);
+  }
+  for(const edit of [{effects:[effect,{kind:'glow',enabled:true}]},{effects:[{...effect,mask:{shape:'ellipse'}}]}]){
     assert.equal(gpu.gpuFrameGraph(plan([{...filtered,...edit}]),.5),null,JSON.stringify(edit));
   }
   assert.ok(gpu.gpuFrameGraph(plan([{...filtered,x:1/1920}]),.5),'integer pixel translations preserve filtering order');
@@ -101,6 +109,7 @@ test('overlay raster cache redraws only when content or design dimensions change
   const context={translate:()=>{}};
   const overlays=load('src/editor/video/gpu/overlay-raster.ts',{
     '../../canvas-surface':{createSurface:()=>{calls.surfaces++;return {width:0,height:0,getContext:()=>context};}},
+    '../../fonts':{fontCssFamily:family=>`"${family}", sans-serif`},
     '../graphics':{drawVideoShape:()=>{calls.shape++;}},
     '../text-renderer':{drawVideoText:()=>{calls.text++;}},
     '../process-effects':{processVideoEffects:async surface=>surface},
@@ -146,6 +155,7 @@ test('static title warming shares in-flight work, reuses motion changes and inva
   const gate=new Promise(resolve=>{release=resolve;});
   const overlays=load('src/editor/video/gpu/overlay-raster.ts',{
     '../../canvas-surface':{createSurface:()=>({width:0,height:0,getContext:()=>({translate(){}})})},
+    '../../fonts':{fontCssFamily:family=>`"${family}", sans-serif`},
     '../graphics':{drawVideoShape(){}},'../text-renderer':{drawVideoText(){}},
     '../process-effects':{processVideoEffects:async source=>{effects++;await gate;return {...source};}},
     '../export-static-scene':caches,'./render-graph':gpu,

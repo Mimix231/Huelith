@@ -38,7 +38,8 @@ export async function readVideoRecovery():Promise<VideoRecovery[]>{
 export async function clearVideoRecovery(id:string):Promise<void>{
   await transaction(true,store=>{
     const prefix=`${id}:version:`;
-    store.delete(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+    const versions=store.getAllKeys(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+    versions.onsuccess=()=>{for(const key of versions.result)store.delete(key);};
     store.delete(`${id}:previous`);
     return store.delete(id);
   });

@@ -5,10 +5,12 @@ import {resolveCutoutHistory,cutoutBounds,cutoutHandles,cutoutShapeHit,resizeCut
 import './CutoutWorkspace.css';
 import {runBirefnetCutout} from '../editor/effects/birefnet-cutout';
 import {matteToRgba} from '../editor/effects/birefnet-matte';
+import type {NormalizedBox} from '../editor/subject-segmentation';
 import {initializeFullCutoutMask} from '../editor/cutout-manual';
+import {drawMattedCutout,refineDetectedMatte,refineMatte} from '../editor/cutout-matting';
 
-type MaskTool = 'edit' | 'keep' | 'remove' | 'eraser' | 'line' | 'lasso' | 'polygon' | 'rectangle' | 'ellipse' | 'hand';
-type MaskView = 'original' | 'mask' | 'preview';
+type MaskTool = CutoutShape['tool'] | 'edit' | 'hand';
+type MaskView = 'source' | 'original' | 'mask' | 'preview';
 type P = { x: number; y: number };
 type Command = { tool: MaskTool | 'clear'; operation: 'keep' | 'remove'; size: number; points: P[] };
 const TOOLS: ReadonlyArray<[MaskTool, string, string]> = [
@@ -60,10 +62,28 @@ export function refineCutoutMask(input: HTMLCanvasElement, feather: number, expa
 /** Reproducible command history: one continuous brush stroke is one action.
  * Undo/redo replays the original saved mask plus commands, avoiding async PNG
  * decoding races and unbounded full-resolution snapshot memory. */
-export function paintCutoutCommand(ctx: CanvasRenderingContext2D, command: Command): void {
+export function paintCutoutCommand(ctx: CanvasRenderingContext2D, command: Command, guide?:HTMLImageElement): void {
   const {points,tool,size,operation}=command;
   if (tool==='clear') {ctx.clearRect(0,0,ctx.canvas.width,ctx.canvas.height);return;}
   if (!points.length) return;
+  if(tool==='refine'){
+    if(!guide)return;
+    const bounds=cutoutBounds({...command,id:'',tool}),pad=size/2+21;
+    const x=Math.max(0,Math.floor(bounds.x-pad)),y=Math.max(0,Math.floor(bounds.y-pad));
+    const w=Math.min(ctx.canvas.width,Math.ceil(bounds.x+bounds.width+pad))-x;
+    const h=Math.min(ctx.canvas.height,Math.ceil(bounds.y+bounds.height+pad))-y;
+    if(w<1||h<1)return;
+    const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
+    const brush=canvas.getContext('2d',{willReadFrequently:true})!;
+    paintCutoutCommand(brush,{tool:'keep',operation:'keep',size,points:points.map(point=>({x:point.x-x,y:point.y-y}))});
+    const coverage=brush.getImageData(0,0,w,h).data;
+    brush.clearRect(0,0,w,h);brush.drawImage(guide,x,y,w,h,0,0,w,h);
+    const matte=ctx.getImageData(x,y,w,h),alpha=new Uint8ClampedArray(w*h);
+    for(let i=0;i<alpha.length;i++)alpha[i]=matte.data[i*4+3];
+    const refined=refineMatte(alpha,brush.getImageData(0,0,w,h),coverage);
+    ctx.putImageData(new ImageData(matteToRgba(refined),w,h),x,y);
+    return;
+  }
   ctx.save();
   ctx.globalCompositeOperation = tool==='eraser'||tool==='remove'||operation==='remove' ? 'destination-out' : 'source-over';
   ctx.strokeStyle='#fff';ctx.fillStyle='#fff';ctx.lineWidth=size;ctx.lineCap='round';ctx.lineJoin='round';
@@ -81,8 +101,10 @@ export function paintCutoutCommand(ctx: CanvasRenderingContext2D, command: Comma
   ctx.restore();
 }
 
-export default function CutoutWorkspace({ layer, onClose, onProcess }: {
-  layer: RasterLayer; onClose: () => void; onProcess: (data: string, width: number, height: number,editable?:{shapes:CutoutShape[];feather:number;expand:number;smoothing:boolean;baseData?:string}) => void;
+export default function CutoutWorkspace({ layer, onClose, onProcess, inline=false, automatic=false }: {
+  layer: RasterLayer; onClose: () => void; onProcess: (data: string, width: number, height: number,
+    editable?:NonNullable<RasterLayer['cutoutMask']>['editable']) => void;
+  inline?:boolean;automatic?:boolean;
 }) {
   const mask=useRef<HTMLCanvasElement|null>(null);
   const initial=useRef<HTMLCanvasElement|null>(null);
@@ -102,6 +124,8 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
   const previewEdit=useRef<CutoutShape|null>(null);
   const modifying=useRef<{id:string;original:CutoutShape;mode:'move'|'handle';handle:number;start:P}|null>(null);
   const originalMaskSnapshot=useRef(false);
+  const request=useRef<AbortController|null>(null),autoStarted=useRef(false);
+  const focusOrigin=useRef<P|undefined>(undefined),previousMask=useRef<{base:HTMLCanvasElement;commands:CutoutHistoryEntry[];hasBase:boolean;smoothing:boolean}|null>(null);
   const dragPan=useRef<P|null>(null);
   const stagePan=useRef<{pointerId:number,dx:number,dy:number}|null>(null);
   const spacePressed=useRef(false);
@@ -117,15 +141,33 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
   const [pan,setPan]=useState<P>({x:0,y:0});
   const [feather,setFeather]=useState(0);
   const [expand,setExpand]=useState(0);
-  const [smoothing,setSmoothing]=useState(true);
+  const [smoothing,setSmoothing]=useState(false);
+  const [removeSpill,setRemoveSpill]=useState(false);
   const [overlayOpacity,setOverlayOpacity]=useState(45);
   const [revision,setRevision]=useState(0);
   const [error,setError]=useState('');
   const [aiBusy,setAiBusy]=useState(false);
   const [aiStatus,setAiStatus]=useState('');
+  const [choosingSubject,setChoosingSubject]=useState(false),[subjectArea,setSubjectArea]=useState<NormalizedBox>();
+  const [canRestore,setCanRestore]=useState(false),[backdrop,setBackdrop]=useState<'checker'|'light'|'dark'>('checker');
   const [cursor,setCursor]=useState<P|null>(null);
   const [dimensions,setDimensions]=useState({width:1,height:1});
+  const [viewportSize,setViewportSize]=useState({width:0,height:0});
+  const displayRatio=Math.min(1,1300/Math.max(dimensions.width,dimensions.height),
+    viewportSize.width?Math.max(1,viewportSize.width-32)/dimensions.width:1,
+    viewportSize.height?Math.max(1,viewportSize.height-32)/dimensions.height:1);
   const repaint=useCallback(()=>setRevision(n=>n+1),[]);
+
+  useEffect(()=>{
+    const stage=viewport.current;
+    if(!stage)return;
+    const observer=new ResizeObserver(([entry])=>{
+      const {width,height}=entry.contentRect;
+      setViewportSize(previous=>previous.width===width&&previous.height===height?previous:{width,height});
+    });
+    observer.observe(stage);
+    return ()=>observer.disconnect();
+  },[]);
 
   useEffect(()=>{
     let cancelled=false; const image=new Image();
@@ -137,13 +179,15 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
       const base=document.createElement('canvas');base.width=w;base.height=h;
       const working=document.createElement('canvas');working.width=w;working.height=h;
       initial.current=base;mask.current=working;
+      setSmoothing(layer.cutoutMask?.editable?.smoothing??false);
+      setRemoveSpill(layer.cutoutMask?.editable?.removeSpill??false);
       originalMaskSnapshot.current=Boolean(layer.cutoutMask?.data&&!layer.cutoutMask.editable || layer.cutoutMask?.editable?.baseData);
       if(layer.cutoutMask?.editable){
         const editable=layer.cutoutMask.editable;
         history.current=editable.shapes.map(shape=>({kind:'add',shape:structuredClone(shape)}));
-        setFeather(editable.feather);setExpand(editable.expand);setSmoothing(editable.smoothing);
-        const ctx=working.getContext('2d');if(ctx)for(const shape of editable.shapes)paintCutoutCommand(ctx,shape);
-        setHistorySize(history.current.length);setHasSelection(editable.shapes.some(shape=>shape.operation==='keep'));
+        setFeather(editable.feather);setExpand(editable.expand);
+        setHistorySize(history.current.length);setHasSelection(!!editable.baseData||editable.shapes.some(shape=>shape.operation==='keep'));
+        setView(editable.baseData?'preview':'original');
         // Reopened editable masks should show their last shape and grips right
         // away; the user should not have to hunt for the Edit tool first.
         if (editable.shapes.length) {
@@ -161,24 +205,27 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
       };
       if(layer.cutoutMask?.editable){
         const editable=layer.cutoutMask.editable;
+        const paintSavedShapes=()=>{
+          const ctx=working.getContext('2d');if(ctx){ctx.clearRect(0,0,w,h);ctx.drawImage(base,0,0);
+            for(const shape of editable.shapes)paintCutoutCommand(ctx,shape,image);}
+          setup();
+        };
         if(editable.baseData){const saved=new Image();saved.onload=()=>{if(cancelled)return;
           base.getContext('2d')?.drawImage(saved,0,0,w,h);
-          const ctx=working.getContext('2d');if(ctx){ctx.clearRect(0,0,w,h);ctx.drawImage(base,0,0);
-            for(const shape of editable.shapes)paintCutoutCommand(ctx,shape);}
-          setup();};saved.onerror=()=>setup();saved.src=editable.baseData;}
-        else setup();
+          paintSavedShapes();};saved.onerror=()=>{if(!cancelled)paintSavedShapes();};saved.src=editable.baseData;}
+        else paintSavedShapes();
       }
       else if(layer.cutoutMask?.data){const stored=new Image();stored.onload=()=>{
         if(cancelled)return;
         base.getContext('2d')?.drawImage(stored,0,0,w,h);
         working.getContext('2d')?.drawImage(stored,0,0,w,h);
-        setHasSelection(true);setup();
+        setHasSelection(true);setView('preview');setup();
       };stored.onerror=()=>{setError('Saved mask could not be loaded; starting empty.');setup();};stored.src=layer.cutoutMask.data;}
       else setup();
     };
     image.onerror=()=>{if(!cancelled)setError('Unable to decode the original image.');};
     image.src=layer.image;
-    return()=>{cancelled=true;};
+    return()=>{cancelled=true;request.current?.abort();request.current=null;};
   },[layer.id,layer.image,layer.cutoutMask?.data,repaint]);
 
   const countHistory=()=>{setHistorySize(history.current.length);setFutureSize(future.current.length);};
@@ -189,7 +236,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     ctx.clearRect(0,0,mask.current.width,mask.current.height);
     // Original committed mask is preserved until the first Clear operation.
     if(!history.current.some(entry=>entry.kind==='clear')&&initial.current)ctx.drawImage(initial.current,0,0);
-    for(const shape of shapes())paintCutoutCommand(ctx,shape);
+    for(const shape of shapes())paintCutoutCommand(ctx,shape,original.current??undefined);
     const mostRecentClear=history.current.map((entry:CutoutHistoryEntry)=>entry.kind).lastIndexOf('clear');
     const anyKeeping=shapes().some(item=>item.operation==='keep'&&!['eraser','remove'].includes(item.tool));
     setHasSelection((mostRecentClear<0&&originalMaskSnapshot.current)||anyKeeping);
@@ -222,6 +269,10 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     return{x:constrain((event.clientX-rect.left)/Math.max(1,rect.width)*dimensions.width,0,dimensions.width),
       y:constrain((event.clientY-rect.top)/Math.max(1,rect.height)*dimensions.height,0,dimensions.height)};
   };
+  const subjectBounds=(a:P,b:P):NormalizedBox=>({
+    x:Math.min(a.x,b.x)/dimensions.width,y:Math.min(a.y,b.y)/dimensions.height,
+    width:Math.abs(a.x-b.x)/dimensions.width,height:Math.abs(a.y-b.y)/dimensions.height,
+  });
   const zoomAbout=(factor:number,x?:number,y?:number)=>{
     const previous=zoom,next=constrain(zoom*factor,.1,16);
     const bounds=viewport.current?.getBoundingClientRect();
@@ -253,6 +304,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     if(polygon.current.length)finishPolygon();
     setTool(next);
     if(next==='keep'||next==='remove')setOperation(next);
+    if(next==='refine'){setOperation('keep');setSmoothing(false);setView('preview');}
   };
   const down=(event:ReactPointerEvent<HTMLCanvasElement>)=>{
     if(!ready||aiBusy)return;
@@ -264,6 +316,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
       dragPan.current={x:event.clientX-pan.x,y:event.clientY-pan.y};return;
     }
     const pos=local(event);
+    if(choosingSubject){focusOrigin.current=pos;setSubjectArea(undefined);return;}
     if(tool==='remove'&&!hasSelection&&!originalMaskSnapshot.current)beginFullMask();
     if(tool==='edit'){
       const chosen=selectedShape();const threshold=10/(zoom* Math.min(1,1300/Math.max(dimensions.width,dimensions.height)));
@@ -294,6 +347,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     }
     if(pointer.current!==event.pointerId)return;
     if(dragPan.current){setPan({x:event.clientX-dragPan.current.x,y:event.clientY-dragPan.current.y});return;}
+    if(focusOrigin.current){setSubjectArea(subjectBounds(focusOrigin.current,local(event)));return;}
     if(modifying.current){
       const m=modifying.current,pos=local(event);
       previewEdit.current=m.mode==='move'?translateCutout(m.original,pos.x-m.start.x,pos.y-m.start.y):resizeCutout(m.original,m.handle,pos);
@@ -314,45 +368,73 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     if(event.currentTarget.hasPointerCapture(event.pointerId))event.currentTarget.releasePointerCapture(event.pointerId);
     pointer.current=null;
     if(dragPan.current){dragPan.current=null;return;}
+    if(focusOrigin.current){
+      const area=subjectBounds(focusOrigin.current,local(event));focusOrigin.current=undefined;
+      if(area.width<.012||area.height<.012){setSubjectArea(undefined);setError('Drag a box large enough to cover the figure.');return;}
+      setSubjectArea(area);setChoosingSubject(false);void runAI(area);return;
+    }
     if(modifying.current){const modified=previewEdit.current;modifying.current=null;previewEdit.current=null;
       if(modified)commitSelectedUpdate(modified);return;}
     const command=activeCommand.current;
     if(command){commit({...command,points:[...command.points]},['keep','remove','eraser'].includes(command.tool));activeCommand.current=null;}
     points.current=[];repaint();
   };
-  const runAI=async()=>{
-    if(!ready||!original.current||!initial.current||!mask.current||aiBusy)return;
+  const runAI=async(subject?:NormalizedBox)=>{
+    if(!ready||!original.current||!initial.current||!mask.current||request.current)return;
+    const job=new AbortController();request.current=job;
+    if(!subject)setSubjectArea(undefined);
     setAiBusy(true);setError('');setAiStatus('Initializing local BiRefNet');
     try{
-      const alpha=await runBirefnetCutout(original.current,setAiStatus);
+      const guide=original.current;
+      const coarse=await runBirefnetCutout(guide,text=>{if(request.current===job)setAiStatus(text);},{subject,signal:job.signal});
+      if(job.signal.aborted||request.current!==job)return;
+      setAiStatus('Refining hair and fine edges at source resolution');
+      const alpha=await refineDetectedMatte(guide,coarse,job.signal);
+      if(job.signal.aborted||request.current!==job)return;
       const w=dimensions.width,h=dimensions.height;
-      const base=initial.current,working=mask.current;
-      // ImageData requires a Uint8ClampedArray backed by ArrayBuffer (not SharedArrayBuffer).
-      // Constructing from the matte performs the required safe copy.
-      const image=new ImageData(new Uint8ClampedArray(matteToRgba(alpha)),w,h);
+      previousMask.current={base:initial.current,hasBase:originalMaskSnapshot.current,commands:history.current,smoothing};
+      setCanRestore(hasSelection);
+      const base=document.createElement('canvas');base.width=w;base.height=h;
+      const working=mask.current;
+      const image=new ImageData(matteToRgba(alpha),w,h);
       for(const canvas of [base,working]){
         const ctx=canvas.getContext('2d');if(!ctx)throw Error('Cannot initialize the Cutout mask canvas.');
         ctx.clearRect(0,0,w,h);ctx.putImageData(image,0,0);
       }
+      initial.current=base;
       originalMaskSnapshot.current=true;
       history.current=[];future.current=[];points.current=[];activeCommand.current=null;
       setHistorySize(0);setFutureSize(0);setHasSelection(true);
       setSelectedId(null);setView('preview');setTool('keep');
-      setAiStatus('AI mask ready — refine with Keep / Remove brushes, then Apply.');
+      setSmoothing(false);
+      setAiStatus('Subject mask ready. Brush over fine edges with Refine Hair.');
       repaint();
-    }catch(cause){setError(cause instanceof Error?cause.message:String(cause));setAiStatus('');}
-    finally{setAiBusy(false);}
+    }catch(cause){if(!job.signal.aborted){setError(cause instanceof Error?cause.message:String(cause));setAiStatus('');}}
+    finally{if(request.current===job){request.current=null;setAiBusy(false);}}
+  };
+  useEffect(()=>{
+    if(ready&&automatic&&!layer.cutoutMask&&!autoStarted.current){autoStarted.current=true;void runAI();}
+  },[ready,automatic,layer.cutoutMask]);
+  const cancelDetection=()=>{
+    request.current?.abort();request.current=null;setAiBusy(false);setAiStatus('Detection cancelled.');
+  };
+  const restoreMask=()=>{
+    const previous=previousMask.current;
+    if(!previous||aiBusy)return;
+    initial.current=previous.base;originalMaskSnapshot.current=previous.hasBase;history.current=previous.commands;future.current=[];
+    setSmoothing(previous.smoothing);
+    previousMask.current=null;setCanRestore(false);setSelectedId(null);setAiStatus('Previous mask restored.');replay();
   };
   const process=()=>{
-    if(!mask.current||!hasSelection)return;
+    if(!mask.current||!hasSelection||aiBusy)return;
     const output=refineCutoutMask(mask.current,feather,expand,smoothing);
-    onProcess(output.toDataURL('image/png'),output.width,output.height,{shapes:shapes().map(item=>structuredClone(item)),feather,expand,smoothing,
+    onProcess(output.toDataURL('image/png'),output.width,output.height,{shapes:shapes().map(item=>structuredClone(item)),feather,expand,smoothing,removeSpill,
       ...(!history.current.some(entry=>entry.kind==='clear') && originalMaskSnapshot.current && initial.current
         ? {baseData:initial.current.toDataURL('image/png')} : {})});
   };
   useEffect(()=>{
     const press=(event:KeyboardEvent)=>{
-      if(!dialog.current)return;
+      if(!dialog.current||inline&&!dialog.current.contains(event.target as Node))return;
       if(event.code==='Space' && !(event.target instanceof HTMLInputElement)){spacePressed.current=true;event.preventDefault();}
       if(tool==='edit' && !event.ctrlKey && !event.metaKey){
         if(event.key==='Delete'||event.key==='Backspace'){event.preventDefault();
@@ -379,7 +461,12 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
   });
   useEffect(()=>{
     if(!ready||!mask.current||!original.current||!preview.current)return;
-    const output=preview.current,ctx=output.getContext('2d');if(!ctx)return;
+    const output=preview.current;
+    const resolution=Math.min(1,Math.max(Math.min(1,1300/Math.max(dimensions.width,dimensions.height)),zoom*displayRatio),
+      Math.sqrt(16_777_216/(dimensions.width*dimensions.height)));
+    const width=Math.max(1,Math.round(dimensions.width*resolution)),height=Math.max(1,Math.round(dimensions.height*resolution));
+    if(output.width!==width||output.height!==height){output.width=width;output.height=height;}
+    const ctx=output.getContext('2d',{willReadFrequently:true});if(!ctx)return;
     const w=output.width,h=output.height;
     ctx.clearRect(0,0,w,h);
     // Live inspection stays responsive for very large source images. Exact
@@ -388,7 +475,8 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     draftMask.getContext('2d')?.drawImage(mask.current,0,0,w,h);
     const ratio=w/dimensions.width;
     const matte=view==='original'?draftMask:refineCutoutMask(draftMask,feather*ratio,Math.round(expand*ratio),smoothing);
-    if(view==='original'){
+    if(view==='source')ctx.drawImage(original.current,0,0,w,h);
+    else if(view==='original'){
       ctx.drawImage(original.current,0,0,w,h);
       ctx.save();ctx.globalAlpha=overlayOpacity/100;ctx.fillStyle='#1ce5a0';
       const overlay=document.createElement('canvas');overlay.width=w;overlay.height=h;
@@ -398,10 +486,13 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     }else if(view==='mask'){
       ctx.fillStyle='#101522';ctx.fillRect(0,0,w,h);ctx.drawImage(matte,0,0,w,h);
     }else{
-      ctx.drawImage(original.current,0,0,w,h);
-      ctx.globalCompositeOperation='destination-in';ctx.drawImage(matte,0,0,w,h);ctx.globalCompositeOperation='source-over';
+      drawMattedCutout(ctx,original.current,matte,w,h,removeSpill);
     }
     const dx=w/dimensions.width,dy=h/dimensions.height;
+    if(subjectArea&&(choosingSubject||aiBusy)){
+      ctx.save();ctx.strokeStyle='#7df4cb';ctx.lineWidth=2;ctx.setLineDash([6,4]);
+      ctx.strokeRect(subjectArea.x*w,subjectArea.y*h,subjectArea.width*w,subjectArea.height*h);ctx.restore();
+    }
     ctx.save();ctx.strokeStyle=operation==='keep'?'#44ffc4':'#ff668e';ctx.lineWidth=2;
     for(const outline of [polygon.current,activeCommand.current?.points??[]]) if(outline.length>1){
       ctx.beginPath();ctx.moveTo(outline[0].x*dx,outline[0].y*dy);
@@ -434,8 +525,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
       }
     }
     void revision;
-  },[ready,revision,view,dimensions,feather,expand,smoothing,operation,tool,overlayOpacity]);
-  const displayRatio=Math.min(1,1300/Math.max(dimensions.width,dimensions.height));
+  },[ready,revision,view,dimensions,feather,expand,smoothing,removeSpill,operation,tool,zoom,displayRatio,overlayOpacity,subjectArea,choosingSubject,aiBusy]);
   const editValue=previewEdit.current??selectedShape();
   const previewChange=(changes:Partial<CutoutShape>)=>{
     const base=previewEdit.current??selectedShape();if(!base)return;
@@ -445,16 +535,17 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
     if(!previewEdit.current)return;const next=previewEdit.current;previewEdit.current=null;
     commitSelectedUpdate(next);
   };
-  return <div className="huelith-cutout-backdrop" role="presentation">
-    <section ref={dialog} tabIndex={-1} className="huelith-cutout-dialog" role="dialog" aria-modal="true" aria-label="Huelith Cutout workspace"
-      onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();if(polygon.current.length){polygon.current=[];repaint();}else onClose();}
+  return <div className={`huelith-cutout-backdrop${inline?' is-inline':''}`} role="presentation">
+    <section ref={dialog} tabIndex={-1} className="huelith-cutout-dialog" data-huelith-cutout role={inline?'region':'dialog'} aria-modal={inline?undefined:true} aria-label="Huelith Cutout workspace"
+      onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();if(choosingSubject){setChoosingSubject(false);setSubjectArea(undefined);focusOrigin.current=undefined;}
+        else if(polygon.current.length){polygon.current=[];repaint();}else onClose();}
         if(event.key==='Enter'&&tool==='polygon'){event.preventDefault();finishPolygon();}}}>
-      <header><div className="cutout-brand"><span>✦</span><div><strong>Cutout Atelier</strong><small>Keep what matters. Clear the rest.</small></div></div><span className="cutout-header-help">Non-destructive layer mask</span><button type="button" onClick={onClose} aria-label="Close Cutout">×</button></header>
+      <header><div className="cutout-brand"><span aria-hidden="true">✦</span><div><strong>Remove Background</strong><small>{layer.name}</small></div></div><span className="cutout-header-help">Layer mask</span><button type="button" onClick={onClose} aria-label="Close Cutout">×</button></header>
       <div className="huelith-cutout-layout">
         <nav className="huelith-cutout-tools" aria-label="Selection tools">
           {TOOLS.filter(([id])=>['keep','remove','hand'].includes(id)).map(([id,symbol,label])=><button
             type="button" key={id} title={label} aria-label={label} aria-pressed={tool===id} onClick={()=>changeTool(id)}>
-            <span aria-hidden="true">{symbol}</span><small>{id==='keep'?'Keep':id==='remove'?'Clear':'Pan'}</small>
+            <span aria-hidden="true">{symbol}</span><small>{id==='keep'?'Keep':id==='remove'?'Remove':'Pan'}</small>
           </button>)}
           <details className="cutout-more-tools"><summary title="More selection tools">More tools</summary>
             {TOOLS.filter(([id])=>!['keep','remove','hand'].includes(id)).map(([id,symbol,label])=><button
@@ -463,7 +554,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
             </button>)}
           </details>
         </nav>
-        <div ref={viewport} className="huelith-cutout-viewport" aria-label="Image and mask editor" onWheel={onWheel}
+        <div ref={viewport} className="huelith-cutout-viewport" data-preview-backdrop={backdrop} aria-label="Image and mask editor" onWheel={onWheel}
           onPointerDown={event=>{
             // Pan across empty stage space as well as directly over the image.
             if(event.target!==event.currentTarget || !(event.button===1||tool==='hand'||spacePressed.current))return;
@@ -479,7 +570,9 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
           <canvas ref={preview} className="huelith-cutout-canvas" style={{
             width:`${dimensions.width*displayRatio*zoom}px`,height:`${dimensions.height*displayRatio*zoom}px`,
             transform:`translate(calc(-50% + ${pan.x}px),calc(-50% + ${pan.y}px))`,
-            cursor:tool==='hand'?'grab':tool==='edit'?editCursor:'crosshair'}} onPointerDown={down} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish}
+            cursor:choosingSubject?'crosshair':tool==='hand'?'grab':tool==='edit'?editCursor:'crosshair'}} onPointerDown={down} onPointerMove={move} onPointerUp={finish}
+            onPointerCancel={()=>{pointer.current=null;dragPan.current=null;focusOrigin.current=undefined;activeCommand.current=null;
+              modifying.current=null;previewEdit.current=null;setSubjectArea(undefined);replay();}}
             onDoubleClick={event=>{
               if(tool==='polygon'){event.preventDefault();finishPolygon();}
               else if(tool==='edit'){
@@ -493,17 +586,23 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
                 if(best<20/zoom)commitSelectedUpdate(insertCutoutNode(current,index,point));
               }
             }} onContextMenu={event=>event.preventDefault()} />
-          {cursor&&ready&&['keep','remove','eraser'].includes(tool)&&<div className="cutout-brush-indicator" style={{
+          {cursor&&ready&&['keep','remove','eraser','refine'].includes(tool)&&<div className="cutout-brush-indicator" style={{
             width:Math.max(3,size*displayRatio*zoom),height:Math.max(3,size*displayRatio*zoom),
             left:`calc(50% + ${pan.x+ (cursor.x-dimensions.width/2)*displayRatio*zoom}px)`,
             top:`calc(50% + ${pan.y+(cursor.y-dimensions.height/2)*displayRatio*zoom}px)`,
           }}/>}<div className="cutout-stage-hint">Ctrl + +/− zoom · Ctrl + wheel zoom to cursor · Middle drag or Space drag to pan</div>
         </div>
         <aside className="huelith-cutout-options" aria-label="Mask controls">
-          <div className="cutout-section-title">Start here</div>
+          <div className="cutout-section-title">Subject</div>
           <button type="button" className="cutout-ai-button" disabled={!ready||aiBusy} onClick={()=>void runAI()}>
-            {aiBusy?'Isolating subject locally…':'✦ Remove Background · BiRefNet (Full)'}
+            {aiBusy?'Isolating subject locally…':hasSelection?'Detect subject again':'Detect subject'}
           </button>
+          <button type="button" className="cutout-manual-start" disabled={!ready||aiBusy} aria-pressed={choosingSubject} onClick={()=>{
+            setChoosingSubject(!choosingSubject);setSubjectArea(undefined);setView('source');setError('');
+          }}>Select subject area</button>
+          {choosingSubject&&<p role="status">Drag a box around the figure, leaving room for hair and loose edges.</p>}
+          {aiBusy&&<button type="button" onClick={cancelDetection}>Cancel detection</button>}
+          {canRestore&&<button type="button" disabled={aiBusy} onClick={restoreMask}>Restore previous mask</button>}
           <button type="button" className="cutout-manual-start" disabled={!ready||aiBusy}
             onClick={()=>{beginFullMask();changeTool('remove');}}>Manual Clear — start with image</button>
           {aiStatus&&<p role="status" className="cutout-ai-status">{aiStatus}</p>}
@@ -514,14 +613,18 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
             <button type="button" aria-pressed={tool==='remove'} onClick={()=>changeTool('remove')}>－ Clear</button>
           </div>
           <label className="cutout-slider">Brush size <output>{size}px</output>
-            <input aria-label="Selection brush size" type="range" min="1" max="1024" value={Math.min(1024,size)}
+            <input aria-label="Selection brush size" type="range" min="1" max="4096" value={Math.min(4096,size)}
               onChange={event=>setSize(+event.target.value)}/></label>
 
           <div className="cutout-section-title">Inspect</div>
           <div className="huelith-cutout-view-modes" role="group" aria-label="Preview mode">
-            {(['original','preview','mask'] as const).map(item=><button type="button" key={item} aria-pressed={view===item}
-              onClick={()=>setView(item)}>{item==='original'?'Overlay':item==='preview'?'Cutout':'Mask'}</button>)}
+            {(['source','preview','original','mask'] as const).map(item=><button type="button" key={item} aria-pressed={view===item}
+              onClick={()=>setView(item)}>{item==='source'?'Original':item==='original'?'Overlay':item==='preview'?'Cutout':'Mask'}</button>)}
           </div>
+          {view==='preview'&&<div className="huelith-cutout-view-modes" role="group" aria-label="Cutout preview backdrop">
+            {(['checker','dark','light'] as const).map(item=><button type="button" key={item} aria-pressed={backdrop===item}
+              onClick={()=>setBackdrop(item)}>{item==='checker'?'Checker':item==='dark'?'Black':'White'}</button>)}
+          </div>}
           <label className="cutout-slider">Zoom <output>{Math.round(zoom*100)}%</output>
             <input aria-label="Cutout zoom" type="range" min=".1" max="16" step=".1" value={zoom}
               onChange={event=>setZoom(+event.target.value)}/></label>
@@ -529,12 +632,16 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
             <button type="button" onClick={()=>zoomAbout(1/1.25)} aria-label="Zoom out">−</button>
             <button type="button" onClick={()=>{setZoom(1);setPan({x:0,y:0});}}>100% / Center</button>
             <button type="button" onClick={()=>zoomAbout(1.25)} aria-label="Zoom in">＋</button>
+            <button type="button" onClick={()=>{setZoom(Math.min(16,2/displayRatio));setView('preview');}}>200% pixels</button>
           </div>
           {view==='original'&&<label className="cutout-slider">Overlay opacity <output>{overlayOpacity}%</output>
             <input aria-label="Mask overlay opacity" type="range" min="5" max="85" step="5" value={overlayOpacity}
               onChange={event=>setOverlayOpacity(+event.target.value)}/></label>}
 
           <div className="cutout-section-title">Refine edge</div>
+          <button type="button" disabled={!hasSelection||aiBusy} aria-pressed={tool==='refine'} onClick={()=>changeTool('refine')}>Refine Hair brush</button>
+          <label className="huelith-cutout-checkbox"><input type="checkbox" checked={removeSpill}
+            onChange={event=>setRemoveSpill(event.target.checked)}/> Remove color spill</label>
           <label className="cutout-slider">Soft edge <output>{feather}px</output>
             <input aria-label="Mask feather" type="range" min="0" max="20" step=".5" value={feather}
               onChange={event=>setFeather(+event.target.value)}/></label>
@@ -548,7 +655,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
             <p>{selectedId?'Drag a mask shape or its control handles. Double-click a path segment to insert a node.':'Choose a previously drawn shape to edit it.'}</p>
             {editValue&&<div className="cutout-edit-parameters">
               <label className="cutout-slider">Selected shape size <output>{Math.round(editValue.size)}px</output>
-                <input aria-label="Selected shape size" type="range" min="1" max="1024" value={Math.min(1024,editValue.size)}
+                <input aria-label="Selected shape size" type="range" min="1" max="4096" value={Math.min(4096,editValue.size)}
                   onChange={event=>previewChange({size:+event.target.value})} onPointerUp={previewCommit} onKeyUp={previewCommit}/></label>
               <div className="cutout-action-toggle" role="group" aria-label="Shape action">
                 <button type="button" aria-pressed={editValue.operation==='keep'} onClick={()=>commitSelectedUpdate({...editValue,operation:'keep'})}>Keep</button>
@@ -573,7 +680,7 @@ export default function CutoutWorkspace({ layer, onClose, onProcess }: {
       </div>
       {error&&<p role="alert" className="huelith-cutout-error">{error}</p>}
       <footer><span>{ready?`${dimensions.width} × ${dimensions.height} · Editable mask · ${historySize} operations`:'Loading image…'}</span>
-        <button onClick={onClose}>Cancel</button><button className="primary" disabled={!ready||!hasSelection} onClick={process}>✓ Apply mask</button></footer>
+        <button onClick={onClose}>Cancel</button><button className="primary" disabled={!ready||!hasSelection||aiBusy} onClick={process}>Apply mask</button></footer>
     </section>
   </div>;
 }

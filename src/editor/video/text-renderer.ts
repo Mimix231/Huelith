@@ -1,4 +1,6 @@
 import type {VideoClip} from './timeline';
+import {fontCssFamily,fontEmojiCssFamily} from '../fonts';
+import {hasEmoji,textGraphemes,takeGraphemes} from '../emoji';
 import type {VideoTextStyle} from './studio-types';
 function wrap(ctx:CanvasRenderingContext2D,text:string,width:number):string[]{
   const lines:string[]=[];for(const paragraph of text.split('\n')){
@@ -9,7 +11,7 @@ function wrap(ctx:CanvasRenderingContext2D,text:string,width:number):string[]{
 }
 function spaced(ctx:CanvasRenderingContext2D,text:string,x:number,y:number,spacing:number){
   if(!spacing){ctx.fillText(text,x,y);return;}
-  const chars=Array.from(text),width=chars.reduce((sum,c)=>sum+ctx.measureText(c).width,0)+Math.max(0,chars.length-1)*spacing;
+  const chars=textGraphemes(text),width=chars.reduce((sum,c)=>sum+ctx.measureText(c).width,0)+Math.max(0,chars.length-1)*spacing;
   let left=ctx.textAlign==='center'?x-width/2:ctx.textAlign==='right'?x-width:x;
   const align=ctx.textAlign;ctx.textAlign='left';for(const char of chars){ctx.fillText(char,left,y);left+=ctx.measureText(char).width+spacing;}ctx.textAlign=align;
 }
@@ -22,8 +24,9 @@ export function drawVideoText(ctx:CanvasRenderingContext2D,clip:VideoClip,w:numb
   }
   const s:VideoTextStyle=clip.textStyle??{},scale=w/referenceWidth*clip.scale,size=(s.fontSize??54)*scale;
   const maxWidth=w*Math.max(.05,Math.min(.98,s.width??.85))*clip.scale,padding=(s.padding??12)*scale,lineHeight=size*(s.lineHeight??1.2);
-  ctx.font=`${s.italic?'italic ':''}${s.fontWeight??700} ${size}px "${s.fontFamily??'Segoe UI'}",sans-serif`;
   const text=(clip.title??'').split('\n').map(p=>p.trim().replace(/\s+/g,' ')).join('\n');
+  const family=hasEmoji(text)?fontEmojiCssFamily(s.fontFamily??'Segoe UI'):fontCssFamily(s.fontFamily??'Segoe UI');
+  ctx.font=`${s.italic?'italic ':''}${s.fontWeight??700} ${size}px ${family}`;
   ctx.textAlign=s.align??'center';ctx.textBaseline='middle';const lines=wrap(ctx,text,maxWidth);
   const width=Math.min(maxWidth,Math.max(0,...lines.map(line=>ctx.measureText(line).width)))+padding*2,height=lineHeight*lines.length+padding*2;
   const left=ctx.textAlign==='center'?-width/2:ctx.textAlign==='left'?-maxWidth/2-padding:maxWidth/2-width+padding;
@@ -40,11 +43,11 @@ export function drawVideoText(ctx:CanvasRenderingContext2D,clip:VideoClip,w:numb
   const words=clip.caption?.words,active=words?.find(word=>localTime>=word.start&&localTime<word.end);
   let cursor=0,activeStart=-1,lineCursor=0;
   for(const word of words??[]){const index=text.indexOf(word.text,cursor);if(index<0)continue;if(word===active)activeStart=index;cursor=index+word.text.length;}
-  let remaining=s.reveal?Math.ceil(Array.from(text).length*Math.max(0,Math.min(1,localTime/s.reveal))):Infinity;
+  let remaining=s.reveal?Math.ceil(textGraphemes(text).length*Math.max(0,Math.min(1,localTime/s.reveal))):Infinity;
   lines.forEach((line,i)=>{
     const y=(i-(lines.length-1)/2)*lineHeight;
-    const visible=Array.from(line).slice(0,remaining).join('');
-    remaining=Math.max(0,remaining-Array.from(line).length-1);
+    const visible=takeGraphemes(line,remaining);
+    remaining=Math.max(0,remaining-textGraphemes(line).length-1);
     if(s.stroke&&s.strokeWidth){ctx.strokeStyle=s.stroke;ctx.lineWidth=s.strokeWidth*scale;ctx.lineJoin='round';ctx.strokeText(visible,x,y);}
     spaced(ctx,visible,x,y,(s.letterSpacing??0)*scale);
     const lineStart=text.indexOf(line,lineCursor);lineCursor=Math.max(lineCursor,lineStart+line.length+1);

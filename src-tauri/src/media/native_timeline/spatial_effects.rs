@@ -6,6 +6,26 @@ use serde_json::Value;
 fn parameter(parameters:&Value,key:&str,default:f64)->f64{
     parameters.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
+pub fn vignette(frame:&mut[u8],w:u32,h:u32,amount:f64,parameters:&Value){
+    let strength=(amount/100.).clamp(0.,1.);
+    if strength==0.||w==0||h==0{return;}
+    let (cx,cy)=(w as f64*parameter(parameters,"centerX",50.)/100.,
+        h as f64*parameter(parameters,"centerY",50.)/100.);
+    let radius=(w as f64).hypot(h as f64)*0.5;
+    let feather=(parameter(parameters,"feather",75.)/100.).clamp(0.01,1.);
+    let inner=(1.-feather)*radius*0.75;
+    let span=(radius-inner).max(1.);
+    for (y,row) in frame.chunks_exact_mut(w as usize*4).enumerate(){
+        let dy2=(y as f64-cy).powi(2);
+        for (x,pixel) in row.chunks_exact_mut(4).enumerate(){
+            if pixel[3]==0{continue;}
+            let t=(((x as f64-cx).powi(2)+dy2).sqrt()-inner)/span;
+            let t=t.clamp(0.,1.);
+            let shade=1.-strength*(t*t*(3.-2.*t));
+            for value in &mut pixel[..3]{*value=(*value as f64*shade).round_ties_even() as u8;}
+        }
+    }
+}
 /// Alpha-preserving pixel-cell average, matching pixelate.ts.
 pub fn pixelate(frame:&mut[u8],w:u32,h:u32,amount:f64,parameters:&Value,scale:f64){
     let (w,h)=(w as usize,h as usize);
@@ -119,6 +139,19 @@ pub fn solarize(frame:&mut[u8],amount:f64,parameters:&Value){
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]fn vignette_matches_authoring_pixels_with_an_off_center_feather(){
+        let mut actual=image::load_from_memory(include_bytes!("../../../../tests/fixtures/native-outline/source.png")).unwrap().into_rgba8();
+        let expected=image::load_from_memory(include_bytes!("../../../../tests/fixtures/native-outline/vignette.png")).unwrap().into_rgba8();
+        let p=serde_json::json!({"centerX":14.,"centerY":75.,"feather":48.});
+        vignette(&mut actual,64,36,75.,&p);
+        for (i,(a,b)) in actual.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate(){
+            assert_eq!(a[3],b[3],"vignette changed alpha at {i}");
+            for c in 0..3{
+                let premult=|px:&[u8]|(px[c] as f64*px[3] as f64/255.).round() as u8;
+                assert!(premult(a).abs_diff(premult(b))<=2,"vignette changed visible color at {i}");
+            }
+        }
+    }
     #[test]fn pixelate_keeps_each_alpha(){
         let mut rgba=vec![255,0,0,255,0,0,255,0,0,255,0,128,0,0,0,0];
         pixelate(&mut rgba,2,2,2.,&Value::Null,1.);

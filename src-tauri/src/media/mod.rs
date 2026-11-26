@@ -6,6 +6,9 @@
 #[cfg(windows)] mod windows_mf;
 #[cfg(windows)] mod gpu_decode;
 mod stream;
+mod audio_dynamics;
+#[cfg(windows)]
+mod time_stretch;
 pub(crate) mod gpu_scene;
 pub(crate) mod native_timeline;
 pub use native_timeline::NativeTimelineJobs;
@@ -18,7 +21,7 @@ pub(crate) mod recording_tools;
 
 pub(crate) fn caption_audio(path:&Path,audio:&[AudioSource],duration:f64,cancelled:&std::sync::atomic::AtomicBool,progress:impl Fn(f64))->Result<(),String>{
     if !duration.is_finite()||duration<=0.||duration>21600.||audio.is_empty()||audio.len()>4096{return Err("Choose an audible timeline of at most six hours and 4096 audio clips".into());}
-    let mut config=StreamConfig{output_path:String::new(),width:16,height:16,fps:1,frame_count:1,bitrate:None,audio:audio.to_vec()};
+    let mut config=StreamConfig{output_path:String::new(),width:16,height:16,fps:1,frame_count:1,bitrate:None,codec:Default::default(),encoder_input:Default::default(),audio:audio.to_vec()};
     stream::validate_stream(&mut config)?;
     #[cfg(windows)]{windows_mf::caption_audio(path,&config.audio,duration,cancelled,progress)}
     #[cfg(not(windows))]{let _=(path,config,cancelled,progress);Err("Local caption audio decoding currently requires Windows".into())}
@@ -100,9 +103,15 @@ pub struct MediaCapabilities {
 pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub display_size: Option<[u32;2]>,
     pub frame_rate_numerator: u32,
     pub frame_rate_denominator: u32,
     pub pixel_format: String,
+    /// The compressed video media subtype read from the completed container.
+    /// None means the decoder did not expose a recognized compressed subtype.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub codec: Option<&'static str>,
     pub duration_100ns: Option<u64>,
 }
 
@@ -152,6 +161,10 @@ pub struct ExportReport {
     pub elapsed_ms: u128,
     pub backend: &'static str,
     pub audio_included: bool,
+    /// Actual on-disk bytes after the MP4 has been atomically published.
+    /// Older/other backend reports can omit this measurement.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub output_bytes: Option<u64>,
 }
 
 pub fn check_dimensions(width: u32, height: u32, fps: u32, frames: u32) -> Result<(), String> {
@@ -173,8 +186,11 @@ fn validate_source_file(path: &str) -> Result<PathBuf, String> {
     let resolved=parent.join(value.file_name().ok_or("Media file name is missing")?);
     let file=std::fs::File::open(&resolved).map_err(|e|format!("Media file is missing or inaccessible: {e}"))?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 16 * 1024 * 1024 * 1024 {
-        return Err("Media file is empty or exceeds the 16 GiB foundation limit".into());
+    // Native source readers and the asset protocol stream ranges. A long
+    // gameplay recording need not fit into memory; bound decoded frames and
+    // working queues instead of rejecting otherwise valid large source files.
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("Media file is empty or is not a regular file".into());
     }
     Ok(resolved)
 }
@@ -216,7 +232,7 @@ pub async fn media_capabilities() -> MediaCapabilities {
         return MediaCapabilities {
         available: started, backend: "Windows Media Foundation", video_decode: started,
         h264_mp4_encode: started, audio_encode: started,
-        note: "H.264/MP4 export with 48 kHz stereo mixing and AAC audio. Available Windows codecs are checked when an export starts.",
+        note: "H.264/AVC and optional H.265/HEVC MP4 export with AAC audio. HEVC requires an available Windows Media Foundation encoder and compatible NV12 input; unsupported choices fail explicitly.",
     }; }
     #[cfg(not(windows))] { MediaCapabilities {
         available: false, backend: "Unavailable on this operating system", video_decode: false,

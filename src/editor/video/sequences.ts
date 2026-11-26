@@ -1,9 +1,11 @@
 import type { VideoProject } from '../project-hub';
-import { defaultTimeline, durationOf, MAX_TIMELINE, trimClip, type VideoClip, type VideoScene, type VideoTimeline } from './timeline';
+import { defaultTimeline, durationOf, MAX_TIMELINE, MAX_VIDEO_TRACKS, trimClip, type VideoClip, type VideoScene, type VideoTimeline } from './timeline';
 import { editableClips } from './timeline-edits';
 import {sourcePosition} from './clip-timing';
+import {frameFootageForCanvas} from './clip-layout';
+import type {CanvasSize} from './canvas-formats';
 
-export type SequenceIdentity = { id: string; name: string;safeInset?:number };
+export type SequenceIdentity = { id: string; name: string;safeInset?:number;formatOrigin?:CanvasSize };
 export type VideoSequence = SequenceIdentity & { scene: VideoScene; width: number; height: number; fps: number };
 export const MAIN_SEQUENCE: SequenceIdentity = { id: 'main', name: 'Timeline 01' };
 
@@ -21,21 +23,29 @@ export function switchSequence(project: VideoProject, target: string): VideoProj
   };
   return {
     ...project, width: next.width, height: next.height, fps: next.fps,
-    sequence: { id: next.id, name: next.name,safeInset:next.safeInset },
+    sequence: { id: next.id, name: next.name,safeInset:next.safeInset,formatOrigin:next.formatOrigin },
     sequences: [...available.filter(sequence => sequence.id !== target), previous],
     timeline: { ...next.scene, assets: current.assets },
   };
 }
 
-export function addLinkedVariant(project:VideoProject,shape:'portrait'|'square'):VideoProject{
+export function addLinkedVariant(project:VideoProject,shape:'portrait'|'square'|'landscape'):VideoProject{
   const current=project.sequence??MAIN_SEQUENCE;
   const master=project.linkedVariants?.[current.id]??current.id;
-  const next=addSequence(project,current.name.slice(0,100)+(shape==='portrait'?' · Vertical':' · Square'),true);
+  const suffix=shape==='portrait'?'Vertical':shape==='landscape'?'Widescreen':'Square';
+  const next=addSequence(project,`${current.name.slice(0,100)} · ${suffix}`,true);
   const long=Math.min(2160,Math.max(project.width,project.height));
   const short=Math.max(2,Math.round(long*9/32)*2);
   const square=Math.max(2,Math.min(2160,project.width,project.height));
-  return {...next,width:shape==='portrait'?short:square,height:shape==='portrait'?long:square,
-    sequence:{...next.sequence!,safeInset:current.safeInset},
+  const wide=Math.min(3840,Math.max(project.width,project.height));
+  const width=shape==='portrait'?short:shape==='landscape'?wide:square;
+  const height=shape==='portrait'?long:shape==='landscape'?Math.max(2,Math.round(wide*9/32)*2):square;
+  const aspectChanged=width*project.height!==height*project.width;
+  const original=current.formatOrigin??{width:project.width,height:project.height};
+  const timeline=next.timeline&&aspectChanged
+    ?frameFootageForCanvas(next.timeline,width*original.height===height*original.width?'restore':'fill'):next.timeline;
+  return {...next,width,height,timeline,
+    sequence:{...next.sequence!,safeInset:current.safeInset,formatOrigin:aspectChanged?original:current.formatOrigin},
     linkedVariants:{...project.linkedVariants,[next.sequence!.id]:master}};
 }
 
@@ -149,7 +159,7 @@ export function makeCompound(timeline: VideoTimeline, ids: string[], name = 'Com
   let track=topIndex===bottomIndex&&rootTracks[topIndex].kind==='video'&&rootTracks[topIndex].purpose!=='adjustment'
     &&!rootTracks[topIndex].muted?rootTracks[topIndex]:undefined;
   if (!track) {
-    if (rootTracks.length >= 24) throw Error('Free a track before creating the compound.');
+    if (rootTracks.length >= MAX_VIDEO_TRACKS) throw Error('Free a track before creating the compound.');
     track = { id: crypto.randomUUID(), name: 'Compounds', kind: 'video', purpose: 'compound', locked: false, muted: false };
     rootTracks = [...rootTracks.slice(0, topIndex), track, ...rootTracks.slice(topIndex)];
   }

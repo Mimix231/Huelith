@@ -1,5 +1,5 @@
 import {classifyMedia} from './media-assets';
-import {isVideoTimeline,makeAsset,MAX_TIMELINE,type VideoAsset,type VideoClip,type VideoTimeline,type VideoTrack} from './timeline';
+import {isVideoTimeline,makeAsset,MAX_TIMELINE,MAX_VIDEO_TRACKS,type VideoAsset,type VideoClip,type VideoTimeline,type VideoTrack} from './timeline';
 
 type ObjectRecord=Record<string,unknown>;
 const record=(value:unknown):ObjectRecord=>value&&typeof value==='object'&&!Array.isArray(value)?value as ObjectRecord:{};
@@ -78,7 +78,7 @@ export function readOtio(document:string,folder:string,existing:VideoAsset[]=[])
   for(const value of list(stack.children)){
     const source=record(value);
     if(schema(source)!=='Track'){warnings.add('Nested stacks require flattening before import.');continue;}
-    if(tracks.length>=24)throw Error('This timeline exceeds the 24-track limit.');
+    if(tracks.length>=MAX_VIDEO_TRACKS)throw Error(`This timeline exceeds the ${MAX_VIDEO_TRACKS}-track limit.`);
     const track:VideoTrack={id:crypto.randomUUID(),name:String(source.name||'Imported track').slice(0,120),
       kind:source.kind==='Audio'?'audio':'video',locked:false,muted:source.enabled===false};
     tracks.unshift(track);

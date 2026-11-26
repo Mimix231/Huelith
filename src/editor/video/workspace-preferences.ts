@@ -1,5 +1,10 @@
-export type StudioLayout={library:number;inspector:number;timeline:number;swap:boolean};
+export type StudioLayout={library:number;inspector:number;timeline:number;swap:boolean;mode?:'cut'|'mix'|'color'};
 export const DEFAULT_STUDIO_LAYOUT:StudioLayout={library:230,inspector:240,timeline:292,swap:false};
+export const VIDEO_LAYOUTS=[
+  {name:'Cut',layout:{library:245,inspector:245,timeline:375,swap:false,mode:'cut'}},
+  {name:'Mix',layout:{library:185,inspector:365,timeline:430,swap:false,mode:'mix'}},
+  {name:'Color',layout:{library:185,inspector:395,timeline:230,swap:false,mode:'color'}},
+] as const satisfies readonly {name:string;layout:StudioLayout}[];
 export const VIDEO_COMMANDS=[
   ['reverse','Play backwards','KeyJ'],['pause','Pause','KeyK'],['forward','Play forwards','KeyL'],
   ['previous','Previous cut','BracketLeft'],['next','Next cut','BracketRight'],
@@ -15,6 +20,7 @@ const bounded=(value:unknown,fallback:number,min:number,max:number)=>typeof valu
 const layout=(value?:Partial<StudioLayout>):StudioLayout=>({
   library:bounded(value?.library,230,175,720),inspector:bounded(value?.inspector,240,180,600),
   timeline:bounded(value?.timeline,292,180,850),swap:value?.swap===true,
+  mode:value?.mode==='cut'||value?.mode==='mix'||value?.mode==='color'?value.mode:undefined,
 });
 export const validStudioKey=(code:string)=>/^(?:Key[A-Z]|Digit\d|BracketLeft|BracketRight|Comma|Period|Semicolon|Slash|Backslash|Minus|Equal|Backquote)$/.test(code);
 

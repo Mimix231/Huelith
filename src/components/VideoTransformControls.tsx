@@ -35,7 +35,7 @@ export default function VideoTransformControls({clip,asset,width,height,clock,on
   }
   function align(axis:'x'|'y',edge:-1|0|1){
     if(edge===0){edit({[axis]:0});return;}
-    const pose=transformAt(clip,clock.time),crop=clipCrop(asset,clip);
+    const pose=transformAt(clip,clock.time,width/height),crop=clipCrop(asset,clip);
     const fitted=asset?.width&&asset.height?fittedSize(asset.width*crop.width,asset.height*crop.height,width,height,clip.fit)
       :{width:width*(clip.textStyle?.width??.75),height:height*.23};
     const radians=pose.rotation*Math.PI/180,cos=Math.abs(Math.cos(radians)),sin=Math.abs(Math.sin(radians));
@@ -61,6 +61,18 @@ export default function VideoTransformControls({clip,asset,width,height,clock,on
       keys={keys} disabled={alignDisabled} onToggle={togglePosition} onCommit={onCommit}
       onEdit={(axis,value)=>edit({[axis]:Math.max(-2,Math.min(2,value))},true)}/>
     {field('rotation','Rotation',-3600,3600,false)}
+    <fieldset className="hv-pivot-controls"><legend>Pivot · canvas position</legend>
+      <div className="hv-pivot-grid" role="group" aria-label="Pivot presets">
+        {([0,.5,1] as const).flatMap((y,row)=>([0,.5,1] as const).map((x,column)=><button key={`${x}:${y}`} type="button"
+          aria-label={`Pivot ${['top','middle','bottom'][row]} ${['left','center','right'][column]}`}
+          aria-pressed={(clip.anchorX??.5)===x&&(clip.anchorY??.5)===y}
+          onClick={()=>onChange({anchorX:x,anchorY:y})}>•</button>))}
+      </div>
+      {(['anchorX','anchorY'] as const).map((name,index)=><label key={name}>{index?'Y':'X'} %
+        <input type="number" min="0" max="100" step="1" value={Math.round((clip[name]??.5)*100)}
+          onChange={event=>{const value=event.currentTarget.valueAsNumber;if(Number.isFinite(value))onChange({[name]:Math.min(1,Math.max(0,value/100))},true);}}
+          onBlur={onCommit} aria-label={`Pivot ${index?'Y':'X'} percent`}/></label>)}
+    </fieldset>
     <div className="hv-inline-actions hv-align-controls">
       {([['x',-1,'Left'],['x',0,'Center'],['x',1,'Right'],['y',-1,'Top'],['y',0,'Middle'],['y',1,'Bottom']] as const)
         .map(([axis,edge,label])=><button key={label} type="button" disabled={alignDisabled} data-hint={`Align ${label.toLowerCase()} on canvas`}

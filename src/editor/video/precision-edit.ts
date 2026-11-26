@@ -1,6 +1,6 @@
 import {sourceBounds} from './clip-timing';
-import {addMediaClip,MAX_TIMELINE,splitClip,trimClip,type VideoAsset,type VideoClip,type VideoTimeline} from './timeline';
-import {separateBoundaryLinks} from './timeline-edits';
+import {addMediaClip,MAX_TIMELINE,splitClip,type VideoAsset,type VideoClip,type VideoTimeline} from './timeline';
+import {linkedSelection,trimLinkedClips,separateBoundaryLinks} from './timeline-edits';
 
 const end=(clip:VideoClip)=>clip.start+clip.duration;
 const close=(a:number,b:number)=>Math.abs(a-b)<1e-6;
@@ -9,30 +9,52 @@ export function precisionEdit(timeline:VideoTimeline,clipId:string,mode:'roll'|'
   const clip=timeline.clips.find(item=>item.id===clipId);
   if(!clip||timeline.tracks.find(track=>track.id===clip.trackId)?.locked)throw Error('Select an unlocked clip.');
   if(!Number.isFinite(delta)||!delta)return timeline;
-  if(clip.linkId&&timeline.clips.some(item=>item.id!==clip.id&&item.linkId===clip.linkId))
-    throw Error('Unlink the selected clip before a precision trim.');
+  const members=new Set(linkedSelection(timeline,[clip.id]));
+  const selected=timeline.clips.filter(item=>members.has(item.id));
+  const requireUnlocked=(clips:VideoClip[])=>{
+    if(clips.some(item=>timeline.tracks.find(track=>track.id===item.trackId)?.locked))
+      throw Error('Unlock the linked tracks before a precision edit.');
+  };
+  requireUnlocked(selected);
   if(mode==='slip'){
-    const asset=timeline.assets.find(item=>item.id===clip.assetId);
-    const available=clip.compound?Math.max(0,...clip.compound.clips.map(end)):asset?.duration;
-    if(available===undefined||asset?.kind==='image'&&!asset.animated)throw Error('Slip requires media with a source duration.');
-    const [lo,hi]=sourceBounds(clip);
-    if(lo+delta<0||hi+delta>available+1e-6)throw Error('The source has insufficient handles for this slip.');
-    return {...timeline,clips:timeline.clips.map(item=>item===clip?{...clip,sourceIn:clip.sourceIn+delta,
-      holdFrame:clip.holdFrame===undefined?undefined:clip.holdFrame+delta,
-      sourceMap:clip.sourceMap?.map(key=>({...key,source:key.source+delta}))}:item)};
+    for(const item of selected){
+      const asset=timeline.assets.find(asset=>asset.id===item.assetId);
+      const available=item.compound?Math.max(0,...item.compound.clips.map(end)):asset?.duration;
+      if(available===undefined||asset?.kind==='image'&&!asset.animated)throw Error('Slip requires media with a source duration.');
+      const [lo,hi]=sourceBounds(item);
+      if(lo+delta<0||hi+delta>available+1e-6)throw Error('A linked source has insufficient handles for this slip.');
+    }
+    return {...timeline,clips:timeline.clips.map(item=>members.has(item.id)?{...item,sourceIn:item.sourceIn+delta,
+      holdFrame:item.holdFrame===undefined?undefined:item.holdFrame+delta,
+      sourceMap:item.sourceMap?.map(key=>({...key,source:key.source+delta}))}:item)};
   }
   const lane=timeline.clips.filter(item=>item.trackId===clip.trackId&&item.id!==clip.id);
   const before=lane.find(item=>close(end(item),clip.start)),after=lane.find(item=>close(item.start,end(clip)));
   if(!before||mode==='slide'&&!after)throw Error(mode==='roll'?'Select the incoming clip at a cut.':'Slide requires an adjacent clip on both sides.');
   const right=mode==='roll'?clip:after!;
-  if([before,right].some(item=>item.linkId&&timeline.clips.some(other=>other.id!==item.id&&other.linkId===item.linkId)))
-    throw Error('Unlink adjacent clips before moving this edit point.');
-  const leftTrim=trimClip(timeline,before.id,'right',delta,minimum);
-  const both=trimClip(leftTrim,right.id,'left',delta,minimum);
-  if(!close(end(both.clips.find(item=>item.id===before.id)!),end(before)+delta)
-    ||!close(both.clips.find(item=>item.id===right.id)!.start,right.start+delta)
-    ||clip.start+delta<0||end(clip)+delta>MAX_TIMELINE&&mode==='slide')throw Error('There are insufficient source handles for this edit.');
-  return mode==='roll'?both:{...both,clips:both.clips.map(item=>item.id===clip.id?{...item,start:item.start+delta}:item)};
+  const leftIds=new Set(linkedSelection(timeline,[before.id]));
+  const rightIds=new Set(linkedSelection(timeline,[right.id]));
+  if([...leftIds].some(id=>rightIds.has(id))||mode==='slide'&&[...members].some(id=>leftIds.has(id)||rightIds.has(id)))
+    throw Error('Clips on opposite sides of this edit belong to the same link group.');
+  const neighbors=timeline.clips.filter(item=>leftIds.has(item.id)||rightIds.has(item.id));
+  requireUnlocked(neighbors);
+  const leftTrim=trimLinkedClips(timeline,before.id,'right',delta,minimum);
+  const both=trimLinkedClips(leftTrim,right.id,'left',delta,minimum);
+  if(neighbors.some(item=>{
+    const changed=both.clips.find(other=>other.id===item.id)!;
+    return leftIds.has(item.id)?!close(end(changed),end(item)+delta):!close(changed.start,item.start+delta);
+  })||mode==='slide'&&selected.some(item=>item.start+delta<0||end(item)+delta>MAX_TIMELINE))
+    throw Error('There are insufficient source handles for this edit.');
+  const result=mode==='roll'?both:{...both,clips:both.clips.map(item=>members.has(item.id)?{...item,start:item.start+delta}:item)};
+  const changedIds=new Set([...leftIds,...rightIds,...(mode==='slide'?members:[])]);
+  for(const item of result.clips.filter(item=>changedIds.has(item.id))){
+    const original=timeline.clips.find(other=>other.id===item.id)!;
+    if(result.clips.some(peer=>peer.id!==item.id&&peer.trackId===item.trackId&&
+      peer.start<end(item)-1e-6&&end(peer)>item.start+1e-6&&
+      !timeline.clips.some(old=>old.id===peer.id&&old.start<end(original)-1e-6&&end(old)>original.start+1e-6)))
+      throw Error('This precision edit would overlap another clip on a linked track.');
+  }
+  return result;
 }
 
 /** Insert on a specific lane, or overwrite just the covered interval. */

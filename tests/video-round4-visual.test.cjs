@@ -1,4 +1,6 @@
 const {test}=require('node:test');
+require('../scripts/video-canvas-runtime.cjs');
+const clipLayout=require('../src/editor/video/clip-layout.ts');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -10,6 +12,7 @@ function load(p,deps){
   const code=ts.transpileModule(read(p),{fileName:p,compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
   const module={exports:{}};
   new Function('module','exports','require',code)(module,module.exports,name=>{
+    if(name==='./text-fonts')return {preloadVideoFonts:async()=>{}};
     if(!(name in deps))throw Error(`${p}: unexpected dependency ${name}`);
     return deps[name];
   });
@@ -49,8 +52,7 @@ function setup(options={}){
   './export-static-scene':{canReuseStaticProcessedClip:()=>false,ProcessedLayerCache:class{hits=0;get(){return undefined;}remember(){}clear(){}}},
     '../canvas-surface':{createSurface:()=>canvas()},'./timeline':tl,
     './preview-render-contract':contract,
-    './clip-layout':{clipCrop:()=>({x:0,y:0,width:1,height:1}),fittedSize:()=>({width:32,height:18}),
-      maskCoverage:()=>canvas(32,18,'#ffffff')},
+    './clip-layout':clipLayout,
     './clip-timing':{sourceTimeAt:(c,t)=>c.sourceIn+t,playbackRateAt:()=>1},
     './motion':{transformAt:(c)=>({x:c.x,y:c.y,scale:c.scale,scaleY:c.scaleY??c.scale,rotation:c.rotation,opacity:c.opacity})},
     './process-effects':{processVideoEffects:effects},
@@ -137,7 +139,7 @@ test('round4 compatibility export accepts authored transitions, temporal effects
     './native-timeline-export':{collectNativeRenderIssues:()=>[{clipLabel:'x',operation:'effect'}]},
     './native-media':{streamNativeVideo:async()=>({})},
     './preview-media-sources':{PreviewMediaSources:class{}},
-    './preview-render-contract':contract,'./preview-frame-compositor':{renderBrowserPreviewFrame:async()=>canvas()},
+    './preview-render-contract':contract,'./preview-frame-compositor':{canvas2dDirectScene:()=>false,renderBrowserPreviewFrame:async()=>canvas()},
   });
   const inner={tracks:[{id:'inside',kind:'video',muted:false}],clips:[clip('child','inside','blue')]};
   const transition={version:1,kind:'effect',preset:'combo-dissolve',duration:.5,placement:'start'};
@@ -190,7 +192,7 @@ test('an isolated authored transition is rejected if its centered cut has no pre
     './native-timeline-export':{collectNativeRenderIssues:()=>[]},
     './native-media':{streamNativeVideo:async()=>({})},
     './preview-media-sources':{PreviewMediaSources:class{}},
-    './preview-render-contract':contract,'./preview-frame-compositor':{renderBrowserPreviewFrame:async()=>canvas()},
+    './preview-render-contract':contract,'./preview-frame-compositor':{canvas2dDirectScene:()=>false,renderBrowserPreviewFrame:async()=>canvas()},
   });
   const scene=timeline([clip('orphan','lower','red',2,2,{transitionIn:{version:1,kind:'effect',
     preset:'combo-dissolve',duration:.5,direction:'left',placement:'cut'}})]);
@@ -210,7 +212,7 @@ test('overlapping transitions are detected before encoding, avoiding partially r
     './native-timeline-export':{collectNativeRenderIssues:()=>[{clipLabel:'x',operation:'effect'}]},
     './native-media':{streamNativeVideo:async()=>{throw Error('should not encode');}},
     './preview-media-sources':{PreviewMediaSources:class{}},
-    './preview-render-contract':contract,'./preview-frame-compositor':{renderBrowserPreviewFrame:async()=>canvas()},
+    './preview-render-contract':contract,'./preview-frame-compositor':{canvas2dDirectScene:()=>false,renderBrowserPreviewFrame:async()=>canvas()},
   });
   const outgoing={version:1,kind:'cross-dissolve',duration:.7,direction:'left',placement:'end'};
   const incoming={version:1,kind:'effect',preset:'combo-dissolve',duration:.8,direction:'left',placement:'cut'};

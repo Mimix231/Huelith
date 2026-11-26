@@ -12,8 +12,8 @@ export class OverlayWorkerClient {
   private newest=new Map<string,number>();
   private nextId=0;
   private disabled=false;
-  async render(source:HTMLCanvasElement,effects:VideoEffect[],context:VideoFrameContext,
-    grade:VideoClip['grade'],slot='overlay',foreground=true):Promise<HTMLCanvasElement|null>{
+  private prepared=false;
+  private open():Worker|null {
     if(this.disabled||typeof Worker==='undefined'||typeof createImageBitmap==='undefined')return null;
     if(!this.worker){
       try{this.worker=new Worker(new URL('./overlay-worker.ts',import.meta.url),{type:'module'});}
@@ -34,7 +34,17 @@ export class OverlayWorkerClient {
       };
       this.worker.onerror=()=>{this.disabled=true;this.close();};
     }
-    const worker=this.worker,id=++this.nextId;
+    return this.worker;
+  }
+  prepare(){
+    if(this.prepared)return;
+    const worker=this.open();
+    if(worker){worker.postMessage({prepare:true});this.prepared=true;}
+  }
+  async render(source:HTMLCanvasElement,effects:VideoEffect[],context:VideoFrameContext,
+    grade:VideoClip['grade'],slot='overlay',foreground=true):Promise<HTMLCanvasElement|null>{
+    const worker=this.open();if(!worker)return null;
+    const id=++this.nextId;
     this.newest.set(slot,id);
     const bitmap=await createImageBitmap(source);
     if(this.worker!==worker||this.newest.get(slot)!==id){bitmap.close();throw superseded();}
@@ -60,6 +70,7 @@ export class OverlayWorkerClient {
   }
   close(){
     this.worker?.terminate();this.worker=null;
+    this.prepared=false;
     this.active?.reject(superseded());this.active=null;
     for(const job of this.queued.values()){job.bitmap.close();job.reject(superseded());}
     this.queued.clear();this.newest.clear();

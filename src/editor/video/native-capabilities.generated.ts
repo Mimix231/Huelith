@@ -14,5 +14,7 @@ export const NATIVE_EFFECT_KINDS = [
   "pixelate",
   "boxblur",
   "posterize",
-  "solarize"
+  "solarize",
+  "sig_0",
+  "vignette"
 ] as const;

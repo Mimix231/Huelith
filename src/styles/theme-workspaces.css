@@ -1,5 +1,5 @@
 /* Shared palette for desktop chrome, dialogs, and the Video Studio workspace. */
-.app[class*="theme-"],.theme-menu-popup[class*="theme-"] {
+.app[class*="theme-"],:is(.theme-menu-popup,.command-menu-popup)[class*="theme-"] {
   --app-bg:var(--theme-ground);
   --panel-bg:var(--theme-paper);
   --title-bg:color-mix(in srgb,var(--theme-paper) 75%,var(--theme-ground));
@@ -31,7 +31,7 @@
   color:var(--text);
   background:var(--theme-ground);
 }
-.app.tone-light,.theme-menu-popup.tone-light {
+.app.tone-light,:is(.theme-menu-popup,.command-menu-popup).tone-light {
   --text:#23232f;
   --on-accent:#fff;
   --canvas-bg:color-mix(in srgb,var(--theme-ground) 87%,#9ea9bb);

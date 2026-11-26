@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDropDown, Refresh, Search } from '@mui/icons-material';
-import { fontCssFamily, systemFonts, type FontCatalog } from '../editor/fonts';
+import { ensureFontStyle, fontCssFamily, fontLoadError, FONT_READY_EVENT, systemFonts, type FontCatalog } from '../editor/fonts';
 
 interface Props {
   value: string;
   onChange: (family: string) => void;
   disabled?: boolean;
+  weight?: string | number;
+  italic?: boolean;
 }
 
 /** Searchable font menu rather than a static HTML datalist. Keeps keyboard focus predictable. */
-export default function FontPicker({ value, onChange, disabled = false }: Props) {
+export default function FontPicker({ value, onChange, disabled = false, weight = 400, italic = false }: Props) {
   const [catalog, setCatalog] = useState<FontCatalog | null>(null);
+  const [fontRevision, setFontRevision] = useState(0);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [highlighted, setHighlighted] = useState(0);
@@ -22,6 +25,15 @@ export default function FontPicker({ value, onChange, disabled = false }: Props)
     let mounted = true;
     void systemFonts().then(next => { if (mounted) setCatalog(next); });
     return () => { mounted = false; };
+  }, []);
+
+  useEffect(() => {
+    void ensureFontStyle(value, weight, italic);
+  }, [value, weight, italic]);
+  useEffect(() => {
+    const updated = () => setFontRevision(value => value + 1);
+    window.addEventListener(FONT_READY_EVENT, updated);
+    return () => window.removeEventListener(FONT_READY_EVENT, updated);
   }, []);
 
   useEffect(() => {
@@ -52,6 +64,7 @@ export default function FontPicker({ value, onChange, disabled = false }: Props)
   }, [catalog, query]);
 
   const choose = (family: string): void => {
+    void ensureFontStyle(family, weight, italic);
     onChange(family);
     setQuery('');
     setHighlighted(0);
@@ -75,9 +88,14 @@ export default function FontPicker({ value, onChange, disabled = false }: Props)
         disabled={disabled}
         onClick={() => setOpen(current => !current)}
       >
-        <span style={{ fontFamily: fontCssFamily(value) }}>{value}</span>
+        <span key={fontRevision} style={{ fontFamily: fontCssFamily(value) }}>{value}</span>
         <ArrowDropDown fontSize="small" />
       </button>
+      {fontLoadError(value, Number(weight) || 400, italic) && (
+        <span className="font-picker-unavailable" role="status" title={fontLoadError(value, Number(weight) || 400, italic)}>
+          Font unavailable
+        </span>
+      )}
       {open && (
         <div className="font-picker-menu" style={position} role="group" aria-label="Installed font families"
           onKeyDown={event => {

@@ -1,5 +1,5 @@
 export type CutoutPoint={x:number;y:number};
-export type CutoutPaintTool='keep'|'remove'|'eraser'|'line'|'lasso'|'polygon'|'rectangle'|'ellipse';
+export type CutoutPaintTool='keep'|'remove'|'eraser'|'refine'|'line'|'lasso'|'polygon'|'rectangle'|'ellipse';
 export interface CutoutShape { id:string;tool:CutoutPaintTool;operation:'keep'|'remove';size:number;points:CutoutPoint[]; }
 export type CutoutHistoryEntry={kind:'add';shape:CutoutShape}|{kind:'update';id:string;shape:CutoutShape}|{kind:'delete';id:string}|{kind:'clear'};
 export function resolveCutoutHistory(history:readonly CutoutHistoryEntry[]):CutoutShape[]{

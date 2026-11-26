@@ -70,7 +70,13 @@ function splitWindow(duration:number,left:number,right:number,fps:number){
   return {before:Math.min(Math.floor(count/2)/fps,left),after:Math.min(Math.ceil(count/2)/fps,right)};
 }
 
+/** Transition geometry depends on authored clip edits and frame rate, never
+ * on the advancing playback clock. Immutable timelines receive one compiled
+ * span list that is reused across every preview frame (and export frame). */
+const authoredSpanCache=new WeakMap<VideoTimeline,Map<number,readonly TransitionSpan[]>>();
 export function authoredTransitions(timeline:VideoTimeline,fps:number):TransitionSpan[]{
+  const existing=authoredSpanCache.get(timeline)?.get(fps);
+  if(existing)return existing as TransitionSpan[];
   const muted=new Set(timeline.tracks.filter(track=>track.muted||track.kind==='audio').map(track=>track.id));
   const spans:TransitionSpan[]=[];
   for(const clip of timeline.clips){
@@ -90,5 +96,8 @@ export function authoredTransitions(timeline:VideoTimeline,fps:number):Transitio
     }
     if(clip.transitionOut)spans.push({from:clip,start:endOf(clip)-clip.transitionOut.duration,end:endOf(clip),transition:clip.transitionOut});
   }
+  let framesByFps=authoredSpanCache.get(timeline);
+  if(!framesByFps){framesByFps=new Map();authoredSpanCache.set(timeline,framesByFps);}
+  framesByFps.set(fps,spans);
   return spans;
 }

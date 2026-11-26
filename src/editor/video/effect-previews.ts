@@ -1,12 +1,13 @@
 import {createVideoEffect} from './effects/catalog';
 import type {VideoEffect} from './effects/types';
+import {applyEffectVariant} from './effect-variants';
 export const FEATURED_VIDEO_EFFECTS=['sig_11','video-motion-trail','chromatic','sig_3','inkwash','video-temporal-echo'] as const;
 export const VIDEO_LIBRARY_EFFECT_NAMES:Partial<Record<VideoEffect['kind'],string>>={chromatic:'Chromatic Split',inkwash:'Paper Ink'};
 /** Card settings are also applied on click, so the illustrated look is real. */
-export const VIDEO_PREVIEW_ALPHA_KINDS=new Set(['outline','glow','shadow','backdrop','radiance','miasma','foil','chromaticsilk','sig_2','sig_6']);
+export const VIDEO_PREVIEW_ALPHA_KINDS=new Set(['outline','glow','shadow','backdrop','radiance','miasma','foil','chromaticsilk','sig_6']);
 export const VIDEO_PREVIEW_BRIGHT_KINDS=new Set(['highlights','whites','atelier_0_2','atelier_0_7','atelier_0_9','atelier_1_10']);
 export const VIDEO_EFFECT_DESIGN_WIDTH=960;
-export function createLibraryVideoEffect(kind:VideoEffect['kind']):VideoEffect{
+export function createLibraryVideoEffect(kind:VideoEffect['kind'],variation='default'):VideoEffect{
  const effect=createVideoEffect(kind);
  effect.referenceWidth=VIDEO_EFFECT_DESIGN_WIDTH;
  const amounts:Record<string,number>={brightness:125,contrast:145,saturate:155,hue:70,exposure:35,temperature:45,tint:35,
@@ -39,5 +40,5 @@ export function createLibraryVideoEffect(kind:VideoEffect['kind']):VideoEffect{
  if(kind==='atelier_1_10')effect.parameters={...effect.parameters,threshold:92,frequency:92};
  if(kind==='atelier_4_7')effect.parameters={...effect.parameters,centerX:59.5,centerY:24.4,frequency:104,angle:22};
  if(kind==='atelier_7_2')effect.parameters={...effect.parameters,threshold:122,frequency:68,colorMix:85};
- return effect;
+ return applyEffectVariant(effect,variation);
 }

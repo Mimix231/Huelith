@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useEditor } from '../editor/store';
-import { fontCssFamily } from '../editor/fonts';
+import { ensureFontStyle, fontCssFamily, fontLoadError, FONT_READY_EVENT } from '../editor/fonts';
 import FontPicker from './FontPicker';
 import FocusTextTools from './FocusTextTools';
 import BufferedColorPicker from './BufferedColorPicker';
@@ -26,6 +26,13 @@ export default function FocusTextEditor() {
   const draft = useEditor(state => state.textDraft);
   const [visual, setVisual] = useState<TextDraft | null>(null);
   const [leaving, setLeaving] = useState(false);
+  const [fontRevision, setFontRevision] = useState(0);
+  const [applying, setApplying] = useState(false);
+  useEffect(() => {
+    const ready = () => setFontRevision(value => value + 1);
+    window.addEventListener(FONT_READY_EVENT, ready);
+    return () => window.removeEventListener(FONT_READY_EVENT, ready);
+  }, []);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const initializedSession = useRef<string | null>(null);
   const cancelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -59,7 +66,13 @@ export default function FocusTextEditor() {
 
   if (!visual) return null;
   const editing = draft ?? visual;
-  const commit = () => useEditor.getState().commitTextDraft();
+  const commit = () => {
+    if (applying) return;
+    setApplying(true);
+    void ensureFontStyle(editing.fontFamily, editing.fontWeight, editing.fontStyle === 'italic')
+      .then(ok => { if (ok) useEditor.getState().commitTextDraft(); })
+      .finally(() => setApplying(false));
+  };
   const cancel = () => useEditor.getState().cancelTextDraft();
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -80,7 +93,7 @@ export default function FocusTextEditor() {
       <div className="focus-text-card">
         <div className="focus-text-toolbar">
           <span className="focus-text-title"><span className="focus-text-symbol">T</span> Focus Text</span>
-          <FontPicker value={editing.fontFamily} onChange={fontFamily => useEditor.getState().setTextFormat({ fontFamily })} />
+          <FontPicker value={editing.fontFamily} weight={editing.fontWeight} italic={editing.fontStyle === 'italic'} onChange={fontFamily => useEditor.getState().setTextFormat({ fontFamily })} />
           <label className="focus-text-number">Size <input aria-label="Focus text size" type="number" min={4} max={600}
             value={editing.fontSize} onChange={event => useEditor.getState().setTextFormat({ fontSize: Number(event.target.value) })} /></label>
           <button type="button" className={`focus-text-format ${editing.fontWeight === '700' ? 'selected' : ''}`}
@@ -93,6 +106,10 @@ export default function FocusTextEditor() {
             onCommit={color => useEditor.getState().setTextFormat({ color })} />
         </div>
         <FocusTextTools draft={editing} />
+        {fontLoadError(editing.fontFamily, Number(editing.fontWeight)||400, editing.fontStyle==='italic') &&
+          <div role="status" className="focus-text-font-warning" data-font-revision={fontRevision}>
+            This installed font could not be loaded. Refresh the font list or install a supported TTF/OTF face.
+          </div>}
         <textarea ref={textarea} autoFocus={!leaving} spellCheck={false}
           aria-label="Type and edit focused text" className="focus-text-input"
           placeholder="Type something beautiful…" value={editing.value} onKeyDown={onKeyDown}
@@ -118,7 +135,7 @@ export default function FocusTextEditor() {
         <footer className="focus-text-footer">
           <span>Enter to apply · Shift+Enter for new line · Esc to cancel</span>
           <div><button type="button" onClick={cancel}>Cancel</button>
-            <button type="button" className="focus-text-apply" onClick={commit}>Apply text ↵</button></div>
+            <button type="button" className="focus-text-apply" disabled={applying} onClick={commit}>Apply text ↵</button></div>
         </footer>
       </div>
     </div>, target,

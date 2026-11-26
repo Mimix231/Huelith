@@ -41,7 +41,7 @@ export function canReuseStaticProcessedClip(timeline:VideoTimeline,clip:VideoCli
   const track=timeline.tracks.find(t=>t.id===clip.trackId);
   const asset=timeline.assets.find(a=>a.id===clip.assetId);
   if(!track||!(asset?.kind==='image'&&!asset.animated||track.kind==='title'&&!asset))return false;
-  if(clip.compound||clip.adjustment||clip.smart||clip.keyframes?.length||clip.animation||clip.caption?.words?.length||
+  if(clip.compound||clip.adjustment||clip.smart||clip.caption?.words?.length||
     clip.textStyle?.reveal||hasParameterKeyframes(clip.mask?.keys)||clip.mask?.featherKeys?.length||
     hasParameterKeyframes(clip.grade?.keys)||hasParameterKeyframes(clip.grade?.mask?.keys)||clip.grade?.basic?.grain||clip.sourceMap?.length||clip.speedCurve?.length)
     return false;
@@ -54,7 +54,25 @@ export function canReuseStaticProcessedClip(timeline:VideoTimeline,clip:VideoCli
  * export. Reusing pixels is safe only when canReuseStaticProcessedClip has
  * rejected keyframes, temporal effects, animated masks and source footage.
  */
+/** A still/title's processed pixels do not change when a clip is split,
+ * moved, faded, or transformed: those operations are composited afterward.
+ * Keep every source/effect/mask/grade field that affects the processed pixels,
+ * while excluding only timing and post-processing placement fields. Moving a
+ * title into a different kind of track remains a distinct pixel operation.
+ * Dynamic video/GIF frames are NEVER admitted to this cache. */
+export function staticProcessedClipKey(clip:VideoClip,asset:VideoTimeline['assets'][number]|undefined,
+  width:number,height:number,designWidth:number,trackKind:string):string{
+  const visual={...clip,
+    id:undefined,trackId:undefined,linkId:undefined,start:undefined,duration:undefined,sourceIn:undefined,
+    x:undefined,y:undefined,scale:undefined,scaleY:undefined,rotation:undefined,keyframes:undefined,animation:undefined,anchorX:undefined,anchorY:undefined,
+    flipX:undefined,flipY:undefined,opacity:undefined,fadeIn:undefined,fadeOut:undefined,
+    blendMode:undefined};
+  return JSON.stringify(['still-layer-v2',trackKind,width,height,designWidth,visual,
+    asset&&[asset.id,asset.path,asset.libraryId,asset.revision,asset.crop]]);
+}
+
 export class ProcessedLayerCache {
+  private worker?:Promise<import('./gpu/overlay-worker-client').OverlayWorkerClient>;
   private entries=new Map<string,HTMLCanvasElement>();
   private bytes=0;
   hits=0;
@@ -76,5 +94,26 @@ export class ProcessedLayerCache {
       this.entries.delete(oldest);
     }
   }
-  clear():void{this.entries.clear();this.bytes=0;this.hits=0;}
+  private openWorker(){
+    this.worker??=import('./gpu/overlay-worker-client').then(module=>new module.OverlayWorkerClient());
+    return this.worker;
+  }
+  prepare(){
+    if(typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined')return;
+    const pending=this.openWorker();
+    void pending.then(worker=>{if(this.worker===pending)worker.prepare();}).catch(()=>{
+      if(this.worker===pending)this.worker=undefined;
+    });
+  }
+  /** Spatial kernels use the exact existing processors in an OffscreenCanvas
+   * worker. Long CPU effects must not starve pointer input or audio refill.
+   * Temporal processors retain their real source-history callback. */
+  async process(source:HTMLCanvasElement,effects:VideoClip['effects'],context:import('./effects/types').VideoFrameContext,
+    grade:VideoClip['grade'],slot:string):Promise<HTMLCanvasElement|null>{
+    if(typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined'||effects?.some(e=>e.enabled&&VIDEO_TEMPORAL_KINDS.has(e.kind)))return null;
+    const worker=await this.openWorker();context.signal?.throwIfAborted();
+    return worker.render(source,effects??[],context,grade,slot);
+  }
+  clear():void{this.entries.clear();this.bytes=0;this.hits=0;
+    void this.worker?.then(worker=>worker.close()).catch(()=>{});this.worker=undefined;}
 }

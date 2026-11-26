@@ -11,13 +11,14 @@ import {AUTHORED_TRANSITION_LOOKUP} from './transition-recipes';
 import {TRANSITION_LOOKUP} from './transitions';
 import {authoredTransitions} from './transition-placement';
 import type {ExportFrameTelemetry} from './export-progress';
-import type {NativeExportReport,NativeStreamSettings} from './native-media';
+import type {Mp4Published,NativeExportReport,NativeStreamSettings} from './native-media';
 import {streamNativeVideo} from './native-media';
 import {PreviewMediaSources} from './preview-media-sources';
 import {createVideoRenderContract} from './preview-render-contract';
 import {renderBrowserPreviewFrame} from './preview-frame-compositor';
 import {ProcessedLayerCache} from './export-static-scene';
 import {createExportFrameReuse} from './export-frame-reuse';
+import {preloadVideoFonts} from './text-fonts';
 
 export type VideoExportBackend='native'|'browser-frames';
 export type VideoExportCompatibility={backend:VideoExportBackend;nativeMissing:string[];notes:string[]};
@@ -76,8 +77,9 @@ export function browserFrameExportIssues(timeline:VideoTimeline,range:{start:num
   walk(timeline,range.start,range.end,0,'');
   return [...new Set(issues)];
 }
-export function selectVideoExportBackend(timeline:VideoTimeline,range:{start:number;end:number},fps=30):VideoExportCompatibility{
-  const native=collectNativeRenderIssues(timeline,range);
+export function selectVideoExportBackend(timeline:VideoTimeline,range:{start:number;end:number},fps=30,
+  output?:{width:number;height:number}):VideoExportCompatibility{
+  const native=collectNativeRenderIssues(timeline,range,output);
   const browser=browserFrameExportIssues(timeline,range,fps);
   // Missing/malformed authored operations are never a valid native fast path.
   if(!native.length&&!browser.length)return {backend:'native',nativeMissing:[],notes:[]};
@@ -88,11 +90,14 @@ export function selectVideoExportBackend(timeline:VideoTimeline,range:{start:num
 }
 
 export async function exportCompatibleVideoFrames(args:{timeline:VideoTimeline;range:{start:number;end:number};
-  settings:NativeStreamSettings;designWidth?:number;signal?:AbortSignal;onProgress:(completed:number,total:number,details?:ExportFrameTelemetry)=>void}):Promise<NativeExportReport>{
+  settings:NativeStreamSettings;designWidth?:number;signal?:AbortSignal;onPublished?:Mp4Published;
+  onProgress:(completed:number,total:number,details?:ExportFrameTelemetry)=>void}):Promise<NativeExportReport>{
   const {timeline,range,settings,signal,onProgress}=args;
   // Routing must be done again at job execution time, not just in Save As.
   const issues=browserFrameExportIssues(timeline,range,settings.fps);
   if(issues.length)throw Error('Browser-frame export cannot reproduce: '+issues.join('; '));
+  // Do not encode a browser-composed title with a substituted generic face.
+  await preloadVideoFonts(timeline,true);
   const sources=new PreviewMediaSources();
   const retained=new ProcessedLayerCache();
   let previousHits=0;
@@ -107,6 +112,6 @@ export async function exportCompatibleVideoFrames(args:{timeline:VideoTimeline;r
         phase:details?.phase??'rendering',
         sourceBackend:'WebView Canvas2D → Rust Media Foundation',native:details?.native}),signal,
       ()=>{const hits=retained.hits;const staticReuse=hits>previousHits;previousHits=hits;
-        return {sourceMs:0,compositeMs:0,staticReuse,sourceBackend:'WebView Canvas2D → Rust Media Foundation'};},reusePrevious);
+        return {sourceMs:0,compositeMs:0,staticReuse,sourceBackend:'WebView Canvas2D → Rust Media Foundation'};},reusePrevious,args.onPublished);
   }finally{retained.clear();sources.close();}
 }

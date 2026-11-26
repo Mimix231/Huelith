@@ -13,9 +13,9 @@ import {TRANSITION_LOOKUP} from './transitions';
 import {VIDEO_FILTER_LOOKUP} from './filters';
 import type {GradeRecipe} from './filters/types';
 import type {VideoEffect} from './effects/types';
-import type {NativeExportReport,NativeStreamSettings,NativeFrameStages} from './native-media';
-import {decodeNativePreview,isNativeMediaDesktop,probeNativeMedia} from './native-media';
-import {verifyEncodedVideo} from './export-verification';
+import type {Mp4Published,NativeExportReport,NativeStreamSettings,NativeFrameStages} from './native-media';
+import {isNativeMediaDesktop,verifySavedMp4} from './native-media';
+import type {Mp4VideoCodec,Mp4EncoderInput} from './encoding-options';
 import {resolvedAssetPath} from './library';
 import {timelineAudioSources} from './audio-plan';
 import type {ExportFrameTelemetry} from './export-progress';
@@ -45,6 +45,7 @@ export type NativeVisualClip={
   id:string;kind:'video'|'image'|'title'|'shape';path:string;title:string;
   start:number;duration:number;sourceIn:number;
   x:number;y:number;scale:number;scaleY:number;rotation:number;opacity:number;fadeIn:number;fadeOut:number;
+  anchorX?:number;anchorY?:number;
   flipX:boolean;flipY:boolean;fit:'fit'|'fill'|'stretch';crop:[number,number,number,number];
   blendMode:string;
   textStyle?:VideoClip['textStyle'];shape?:VideoClip['shape'];mask?:VideoClip['mask'];
@@ -75,7 +76,8 @@ export const NATIVE_TRANSITION_KINDS=new Set(['cross-dissolve','wipe','slide','e
 /** Collect every unsupported operation before starting the native encoder.
  * Unlike the old first-error gate, this can report all affected timeline clips.
  */
-function clipNativeIssues(clip:VideoClip,asset:VideoAsset|undefined,trackKind:string):string[]{
+type NativeOutputSize={width:number;height:number};
+function clipNativeIssues(clip:VideoClip,asset:VideoAsset|undefined,trackKind:string,output?:NativeOutputSize):string[]{
   const unsupported:string[]=[];
   if(clip.compound)unsupported.push('compound timelines');
   if(clip.adjustment)unsupported.push('adjustment clips');
@@ -86,6 +88,14 @@ function clipNativeIssues(clip:VideoClip,asset:VideoAsset|undefined,trackKind:st
   if(clip.effects?.some(e=>e.enabled&&e.kind==='video-filter'&&!VIDEO_FILTER_LOOKUP.has(e.parameters?.lookId??'')))
     unsupported.push('missing filter look definition');
   if(clip.effects?.some(e=>e.enabled&&e.mask?.keys&&Object.values(e.mask.keys).some(lane=>Array.isArray(lane)&&lane.length>0)))unsupported.push('animated individual effect masks');
+  if(clip.effects?.some(e=>e.enabled&&(e.kind==='vignette'||e.kind==='sig_0'))){
+    // These effects depend on the input pixel grid. The browser applies them
+    // after fitting/cropping/keying; the native effects stage precedes those steps.
+    const footage=trackKind!=='title'&&!clip.shape&&asset;
+    const cropped=[clip.crop,footage?asset.crop:undefined].some(c=>c&&(c.x!==0||c.y!==0||c.width!==1||c.height!==1));
+    if(clip.chromaKey||cropped||(footage&&output&&(asset.width!==output.width||asset.height!==output.height)))
+      unsupported.push('Vignette or Hyper Outline on cropped, resized, or chroma-keyed footage');
+  }
   if(clip.effects?.some(e=>e.enabled&&e.kind==='outline'&&e.parameters?.outlineStyle&&e.parameters.outlineStyle!=='classic'&&
     !((trackKind==='title'||!!clip.shape)&&['neon','soft','double','gradient','electric'].includes(e.parameters.outlineStyle)&&
       e.parameters.silhouetteMode!=='edge')))
@@ -103,7 +113,7 @@ function clipNativeIssues(clip:VideoClip,asset:VideoAsset|undefined,trackKind:st
   return [...new Set(unsupported)];
 }
 export type NativeRenderIssue={clipId:string;clipLabel:string;trackId:string;start:number;operation:string};
-export function collectNativeRenderIssues(timeline:VideoTimeline,range:{start:number;end:number}):NativeRenderIssue[]{
+export function collectNativeRenderIssues(timeline:VideoTimeline,range:{start:number;end:number},output?:NativeOutputSize):NativeRenderIssue[]{
   const assets=new Map(timeline.assets.map(a=>[a.id,a]));
   const tracks=new Map(timeline.tracks.map(t=>[t.id,t]));
   const issues:NativeRenderIssue[]=[];
@@ -111,13 +121,13 @@ export function collectNativeRenderIssues(timeline:VideoTimeline,range:{start:nu
     const track=tracks.get(clip.trackId);
     if(!track||track.muted||track.kind==='audio'||clip.start>=range.end||clip.start+clip.duration<=range.start)continue;
     const asset=assets.get(clip.assetId??'');
-    for(const operation of clipNativeIssues(clip,asset,track.kind))issues.push({clipId:clip.id,
+    for(const operation of clipNativeIssues(clip,asset,track.kind,output))issues.push({clipId:clip.id,
       clipLabel:clip.title||asset?.name||clip.id,trackId:track.id,start:clip.start,operation});
   }
   return issues;
 }
-function assertNativeCoverage(timeline:VideoTimeline,range:{start:number;end:number}):void{
-  const issues=collectNativeRenderIssues(timeline,range);
+function assertNativeCoverage(timeline:VideoTimeline,range:{start:number;end:number},output:NativeOutputSize):void{
+  const issues=collectNativeRenderIssues(timeline,range,output);
   if(!issues.length)return;
   // Include every issue, not just the first one encountered during export.
   const summary=issues.map(i=>`"${i.clipLabel}" @ ${i.start.toFixed(2)}s (${i.operation})`).join('; ');
@@ -129,7 +139,7 @@ export async function prepareNativeVisualPlan(args:{timeline:VideoTimeline;range
   const {timeline,range,width,height,fps}=args;
   const assets=new Map(timeline.assets.map(asset=>[asset.id,asset]));
   const clips:NativeVisualClip[]=[];
-  assertNativeCoverage(timeline,range);
+  assertNativeCoverage(timeline,range,{width,height});
   // Paint lower tracks first, exactly as the native MP4 timeline export does.
   for(const track of [...timeline.tracks].reverse()){
     if(track.muted||track.kind==='audio')continue;
@@ -143,7 +153,7 @@ export async function prepareNativeVisualPlan(args:{timeline:VideoTimeline;range
       clips.push({id:clip.id,kind:clip.shape?'shape':track.kind==='title'||(!asset&&clip.title)?'title':asset!.kind as 'video'|'image',
         path:asset?await resolvedAssetPath(asset):'',title:clip.title??'',start:clip.start,
         duration:clip.duration,sourceIn:clip.sourceIn,x:clip.x,y:clip.y,scale:clip.scale,scaleY:clip.scaleY??clip.scale,
-        rotation:clip.rotation,opacity:clip.opacity,fadeIn:clip.fadeIn,fadeOut:clip.fadeOut,
+        rotation:clip.rotation,opacity:clip.opacity,fadeIn:clip.fadeIn,fadeOut:clip.fadeOut,anchorX:clip.anchorX,anchorY:clip.anchorY,
         flipX:!!clip.flipX,flipY:!!clip.flipY,fit:clip.fit??'fit',
         crop:[base.x+base.width*crop.x,base.y+base.height*crop.y,base.width*crop.width,base.height*crop.height],
         blendMode:clip.blendMode??'source-over',textStyle:clip.textStyle,shape:clip.shape,mask:clip.mask,
@@ -173,7 +183,7 @@ export async function prepareNativeVisualPlan(args:{timeline:VideoTimeline;range
 }
 
 export async function prepareNativeTimelinePlan(args:{timeline:VideoTimeline;range:{start:number;end:number};width:number;height:number;
-  fps:number;frameCount:number;bitrate?:number;outputPath:string;audioTrackId?:string;includeAudio?:boolean}):Promise<NativeTimelinePlan>{
+  fps:number;frameCount:number;bitrate?:number;codec?:Mp4VideoCodec;encoderInput?:Mp4EncoderInput;outputPath:string;audioTrackId?:string;includeAudio?:boolean}):Promise<NativeTimelinePlan>{
   const {timeline,range,width,height,fps,frameCount,outputPath,bitrate}=args;
   const visuals=await prepareNativeVisualPlan({timeline,range,width,height,fps});
   // Audio mixing is native, too.
@@ -181,12 +191,12 @@ export async function prepareNativeTimelinePlan(args:{timeline:VideoTimeline;ran
   // The range-aware audio plan is already output-relative; rebase only once.
   const audio=(args.includeAudio===false?[]:timelineAudioSources(resolved,range))
     .filter(source=>args.audioTrackId===undefined||source.trackId===args.audioTrackId);
-  return {graphVersion:NATIVE_GRAPH_VERSION,stream:{outputPath,width,height,fps,frameCount,bitrate,audio},rangeStart:range.start,
+  return {graphVersion:NATIVE_GRAPH_VERSION,stream:{outputPath,width,height,fps,frameCount,bitrate,codec:args.codec??'h264',encoderInput:args.encoderInput??'compatible',audio},rangeStart:range.start,
     background:visuals.background,clips:visuals.clips};
 }
 
 export async function exportNativeTimeline(plan:NativeTimelinePlan,signal:AbortSignal|undefined,
-  onProgress:(completed:number,total:number,details?:ExportFrameTelemetry)=>void):Promise<NativeExportReport>{
+  onProgress:(completed:number,total:number,details?:ExportFrameTelemetry)=>void,onPublished?:Mp4Published):Promise<NativeExportReport>{
   if(!isNativeMediaDesktop())throw Error('Native-only export is available only in the Huelith Windows application.');
   signal?.throwIfAborted();
   const jobId=crypto.randomUUID();
@@ -203,12 +213,10 @@ export async function exportNativeTimeline(plan:NativeTimelinePlan,signal:AbortS
     const report=await invoke<NativeExportReport>('media_export_native_timeline',{jobId,plan});
     signal?.removeEventListener('abort',cancel);
     onProgress(plan.stream.frameCount,plan.stream.frameCount,{phase:'verifying'});
-    const info=await probeNativeMedia(report.outputPath);
-    verifyEncodedVideo(plan.stream,report,info);
-    const preview=await decodeNativePreview(report.outputPath);
-    if(!preview.width||!preview.height||preview.rgba.length!==preview.width*preview.height*4)
-      throw Error('The native MP4 output has no decodable first frame.');
-    onProgress(plan.stream.frameCount,plan.stream.frameCount,{phase:'verified'});
+    const saved={report};
+    await onPublished?.(saved);
+    await verifySavedMp4(plan.stream,saved);
+    onProgress(report.framesWritten,plan.stream.frameCount,{phase:'verified',elapsedMs:report.elapsedMs});
     return report;
   } finally {
     unlisten();signal?.removeEventListener('abort',cancel);

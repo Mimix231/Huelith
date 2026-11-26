@@ -68,7 +68,7 @@ test('video file validation rejects broken nested timelines but remains Stage A/
   assert.match(code,/timeline\?: VideoTimeline/);
   assert.match(code,/v.timeline === undefined \|\| isVideoTimeline/);
   assert.match(code,/format: 'huelith-video'/);
-  assert.match(file('src/App.tsx'),/onChange=\{next => \{ setVideoProject\(next\); setVideoSaved\(false\); \}\}/);
+  assert.match(file('src/App.tsx'),/onChange=\{next\s*=>\s*\{\s*setVideoProject\((?:pruneLinkedMusicSources\(next\)|next)\);\s*setVideoSaved\(false\);\s*\}\}/);
 });
 test('Video Editor operates on the project and uses native encoded edited frames, not test-pattern exports',()=>{
   const component=file('src/components/VideoWorkspace.tsx');
@@ -84,7 +84,8 @@ test('Video Editor operates on the project and uses native encoded edited frames
   assert.match(file('src/editor/video/frame-png.ts'),/renderNativeTimelinePng/);
   assert.ok(file('src/editor/video/effects-worker.ts').includes('processVideoEffects'));
   assert.doesNotMatch(exporter,/(?:from .*ffmpeg|exec\(|exportNativeTestPattern)/i);
-  assert.match(component,/mixes audible tracks/);
+  assert.match(exporter,/timelineAudioSources\(resolved,args\.range\)/);
+  assert.match(exporter,/includeAudio===false\?\[\]/);
   assert.match(file('src/components/CreativeHub.tsx'),/Cut, arrange, tell your story/);
 });
 test('video playback advances from both endpoints even when the first animation frame has an earlier timestamp',()=>{
@@ -109,7 +110,7 @@ test('video playback advances from both endpoints even when the first animation 
       const {VideoPlaybackTransport}=require('./helpers/load-typescript.cjs').loadTypeScript(path.join(root,'src/editor/video/playback-transport.ts'));
       const transport=new VideoPlaybackTransport(()=>now);
       const frames=new Map();
-      const stop=clock.runInNewContext({head,playing,total,direction,transport,audioPlan:[],looping:{current:undefined},performance:{now:()=>now},
+      const stop=clock.runInNewContext({head,playing,total,direction,transport,audioPlan:[],looping:{current:undefined},playOnceEnd:{current:undefined},performance:{now:()=>now},
         cap:(value,min,max)=>Math.max(min,Math.min(max,value)),
         requestAnimationFrame:callback=>{frames.set(++nextFrame,callback);return nextFrame;},
         cancelAnimationFrame:id=>frames.delete(id),

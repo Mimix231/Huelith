@@ -1,5 +1,6 @@
 //! A bounded producer/consumer export session. All COM work lives on its worker.
 use super::{check_dimensions, validate_output_path, validate_source_file, ExportReport};
+use super::audio_dynamics::{AudioBus,Dynamics};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::{self, SyncSender, Sender}}, time::Duration};
@@ -13,10 +14,13 @@ pub struct AudioSource {
     #[serde(default)] pub required:bool,
     #[serde(default)] pub track_id:Option<String>,
     #[serde(default)] pub source_map:Vec<SourceKey>,
+    #[serde(default)] pub maintain_pitch:bool,
+    #[serde(default)] pub gameplay_accents:bool,
     #[serde(default)] pub gain_layers:Vec<GainLayer>,
     #[serde(default)] pub channel_mode:ChannelMode,
     #[serde(default)] pub voice:Option<VoiceTreatment>,
     #[serde(default)] pub voice_offset:f64,
+    #[serde(default)] pub buses:Vec<AudioBus>,
 }
 
 #[derive(Debug,Clone,Copy,Default,Deserialize)]
@@ -48,6 +52,8 @@ enum KeyEasing { Linear, EaseIn, EaseOut, EaseInOut, Hold }
 #[derive(Debug, Clone, Deserialize)]
 struct DuckRange { start:f64, end:f64, amount:f64, attack:f64, release:f64 }
 #[derive(Debug, Clone, Deserialize)]
+struct AudioBlend { start:f64, end:f64, enter:bool, #[serde(default)] linear:bool }
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct GainLayer {
     offset:f64, duration:f64, volume:f64, fade_in:f64, fade_out:f64,
@@ -56,6 +62,8 @@ pub struct GainLayer {
     #[serde(default)] pan:f64,
     #[serde(default)] pan_keys:Vec<GainKey>,
     #[serde(default)] duck:Vec<DuckRange>,
+    #[serde(default)] duck_indexed:bool,
+    #[serde(default)] crossfades:Vec<AudioBlend>,
 }
 fn unity()->f64{1.}
 
@@ -134,13 +142,22 @@ impl AudioSource {
             let t=local+layer.offset;
             let volume=key_value(&layer.keys,t,layer.volume);
             let mut reduction=0_f64;
-            for range in &layer.duck {
+            let ranges=if layer.duck_indexed&&layer.duck.len()>2{
+                let split=layer.duck.partition_point(|range|range.start<=t);
+                &layer.duck[split.saturating_sub(1)..(split+1).min(layer.duck.len())]
+            }else{&layer.duck[..]};
+            for range in ranges {
                 if t<range.start-range.attack || t>range.end+range.release { continue; }
                 let ramp=if t<range.start { (t-range.start+range.attack)/range.attack }
                     else if t>range.end { (range.end+range.release-t)/range.release } else { 1. };
                 reduction=reduction.max(ramp*range.amount);
             }
             gain*=layer.bus_gain*volume*fades(t,layer.duration,layer.fade_in,layer.fade_out)*(1.-reduction);
+            for blend in &layer.crossfades {
+                let progress=((t-blend.start)/(blend.end-blend.start)).clamp(0.,1.);
+                let level=if blend.enter { progress } else { 1.-progress };
+                gain*=if blend.linear { level } else { (level*std::f64::consts::FRAC_PI_2).sin() };
+            }
         }
         gain
     }
@@ -153,25 +170,43 @@ impl AudioSource {
             || self.source_map[0].time!=0. || (self.source_map[0].source-self.source_in).abs()>0.001
             || self.source_map.iter().any(|key|!finite(&[key.time,key.source])||key.source<0.)
             || self.source_map.windows(2).any(|pair|pair[1].time<=pair[0].time || pair[1].source<=pair[0].source
-                || (pair[1].source-pair[0].source)/(pair[1].time-pair[0].time)>16.01)) { return false; }
-        self.gain_layers.len()<=7 && self.gain_layers.iter().all(|layer|{
+                || (pair[1].source-pair[0].source)/(pair[1].time-pair[0].time)>100.01)) { return false; }
+        self.gain_layers.len()<=14 && self.gain_layers.iter().all(|layer|{
             finite(&[layer.offset,layer.duration,layer.volume,layer.fade_in,layer.fade_out,layer.bus_gain])
                 && layer.offset>=0. && layer.duration>0. && (0. ..=2.).contains(&layer.volume)
                 && (0. ..=2.).contains(&layer.bus_gain)
                 && (0. ..=layer.duration).contains(&layer.fade_in) && (0. ..=layer.duration).contains(&layer.fade_out)
                 && valid_keys(&layer.keys,0.,2.) && (-1. ..=1.).contains(&layer.pan) && valid_keys(&layer.pan_keys,-1.,1.)
-                && layer.duck.len()<=4096 && layer.duck.iter().all(|range|{
+                && layer.crossfades.len()<=2 && layer.crossfades.iter().all(|blend|
+                    finite(&[blend.start,blend.end])&&blend.start>=0.&&blend.end>blend.start&&blend.end<=layer.duration+1e-7)
+                && layer.duck.len()<=4096 && (!layer.duck_indexed||layer.duck.windows(2).all(|pair|
+                    pair[0].end<=pair[1].start&&pair[0].amount==pair[1].amount&&pair[0].attack==pair[1].attack&&pair[0].release==pair[1].release))
+                && layer.duck.iter().all(|range|{
                     finite(&[range.start,range.end,range.amount,range.attack,range.release]) && range.start<range.end
                         && (0. ..=1.).contains(&range.amount) && (0. ..=10.).contains(&range.attack) && (0. ..=10.).contains(&range.release)
                 })
         })
     }
 }
+/// Output codec selected for an MP4 export. Missing values retain the
+/// Round 1-17 H.264 behavior for older projects, IPC calls, and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all="lowercase")]
+pub enum VideoCodec { #[default] H264, Hevc }
+
+/// Backward compatible preference for Media Foundation's frame input. The
+/// encoder MFT may still run on the CPU; this does not claim GPU zero-copy.
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(rename_all="lowercase")]
+pub enum EncoderInputPreference {Auto,#[default] Compatible,Nv12}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct StreamConfig {
     pub output_path:String, pub width:u32, pub height:u32, pub fps:u32, pub frame_count:u32,
     #[serde(default)] pub bitrate:Option<u32>,
+    #[serde(default)] pub codec:VideoCodec,
+    #[serde(default)] pub encoder_input:EncoderInputPreference,
     #[serde(default)] pub audio:Vec<AudioSource>,
 }
 /// Timings from the native sink; `submitMs` is the time spent in Media
@@ -212,6 +247,19 @@ pub(super) fn validate_stream(config:&mut StreamConfig)->Result<(),String>{
 }
 pub(super) fn validate_audio_sources(audio:&mut [AudioSource])->Result<(),String>{
     if audio.len()>4096 {return Err("At most 4096 audible clips can be mixed at once".into());}
+    let mut routes=HashMap::<&str,(&Dynamics,Option<&str>,Option<&str>)>::new();
+    for source in audio.iter(){
+        if source.buses.len()>7{return Err("Too many nested audio buses".into());}
+        for (index,bus) in source.buses.iter().enumerate(){
+            let parent=source.buses.get(index+1).map(|item|item.id.as_str());
+            let route=(&bus.dynamics,parent,source.track_id.as_deref());
+            if bus.id.is_empty()||bus.id.len()>8192||!bus.dynamics.valid()
+                ||source.buses[..index].iter().any(|earlier|earlier.id==bus.id)
+                ||routes.insert(&bus.id,route).is_some_and(|previous|previous!=route){
+                return Err("Invalid track audio processing or bus routing".into());
+            }
+        }
+    }
     for source in audio {
         if ![source.start,source.source_in,source.duration,source.volume,source.fade_in,source.fade_out].iter().all(|n|n.is_finite())
             ||source.start<0.||source.source_in<0.||source.duration<=0.||source.duration>21600.||!(0.0..=2.0).contains(&source.volume)
@@ -330,8 +378,40 @@ impl Drop for MediaExportSessions {
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[test] fn video_codecs_validate_and_legacy_streams_default_to_h264(){
+        let legacy=serde_json::json!({"outputPath":"movie.mp4","width":1920,"height":1080,
+            "fps":60,"frameCount":120,"bitrate":6_000_000,"audio":[]});
+        let parsed:StreamConfig=serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.codec,VideoCodec::H264);
+        let mut hevc=legacy.clone();hevc["codec"]=serde_json::json!("hevc");
+        let parsed:StreamConfig=serde_json::from_value(hevc).unwrap();
+        assert_eq!(parsed.codec,VideoCodec::Hevc);
+        let mut invalid=legacy;invalid["codec"]=serde_json::json!("av1");
+        assert!(serde_json::from_value::<StreamConfig>(invalid).is_err());
+    }
+    #[test] fn encoder_input_preference_is_backward_compatible_and_validated(){
+        let legacy=serde_json::json!({"outputPath":"movie.mp4","width":1280,"height":720,
+            "fps":30,"frameCount":300,"audio":[]});
+        let config:StreamConfig=serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(config.encoder_input,EncoderInputPreference::Compatible);
+        for (label,expected) in [("auto",EncoderInputPreference::Auto),
+            ("compatible",EncoderInputPreference::Compatible),("nv12",EncoderInputPreference::Nv12)]{
+            let mut request=legacy.clone();request["encoderInput"]=serde_json::json!(label);
+            let settings:StreamConfig=serde_json::from_value(request).unwrap();
+            assert_eq!(settings.encoder_input,expected);
+        }
+        let mut invalid=legacy;invalid["encoderInput"]=serde_json::json!("gpu-guaranteed");
+        assert!(serde_json::from_value::<StreamConfig>(invalid).is_err());
+    }
+    #[test] fn requested_custom_video_bitrates_reach_native_validation(){
+        for bitrate in [500_000u32,6_000_000,8_000_000,12_000_000,18_000_000,35_000_000,100_000_000]{
+            let mut config=StreamConfig{output_path:"movie.mp4".into(),width:1920,height:1080,
+                fps:60,frame_count:60,bitrate:Some(bitrate),codec:VideoCodec::Hevc,encoder_input:Default::default(),audio:vec![]};
+            assert!(validate_stream(&mut config).is_ok(),"{bitrate} bps");
+        }
+    }
     #[test] fn streaming_allows_long_movies_without_raw_file_budget(){
-        let mut config=StreamConfig{output_path:"movie.mp4".into(),width:1920,height:1080,fps:30,frame_count:180_000,bitrate:None,audio:vec![]};
+        let mut config=StreamConfig{output_path:"movie.mp4".into(),width:1920,height:1080,fps:30,frame_count:180_000,bitrate:None,codec:Default::default(),encoder_input:Default::default(),audio:vec![]};
         assert!(validate_stream(&mut config).is_ok());config.frame_count=0;assert!(validate_stream(&mut config).is_err());
     }
 }

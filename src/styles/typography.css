@@ -118,6 +118,20 @@
   text-overflow: ellipsis;
 }
 .font-picker-trigger svg { font-size: 16px; }
+/* An unavailable installed font must never masquerade as a generic face. */
+.font-picker-unavailable {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  z-index: 2;
+  font-size: 9px;
+  color: var(--text);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px 5px;
+  white-space: nowrap;
+}
 .font-picker-menu {
   position: fixed;
   width: 255px;
@@ -297,4 +311,14 @@
     display: none;
   }
   .huelith-window-controls button { width: 35px; }
+}
+
+.focus-text-font-warning {
+  margin: 5px 12px 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--control-bg);
+  font-size: 10px;
 }

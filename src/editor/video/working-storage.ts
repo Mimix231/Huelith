@@ -1,5 +1,7 @@
 import type {VideoProject} from '../project-hub';
 import type {NativeExportReport} from './native-media';
+import type {VideoExportSettings} from './delivery';
+import type {Mp4SizeObservation} from './export-size-planner';
 
 type View = {head:number;zoom:number;selection:string[];path:string[];sequenceId?:string};
 type Views = Record<string,View>;
@@ -17,7 +19,7 @@ export function saveVideoView(id:string,view:View){
   }catch{/* View preferences do not change project data. */}
 }
 
-export type FinishedExport=NativeExportReport & {id:string;name:string;created:number;credits:string;format:string;directory?:string};
+export type FinishedExport=NativeExportReport & Mp4SizeObservation & {id:string;name:string;created:number;credits:string;format:string;directory?:string};
 export const VIDEO_DELIVERIES_CHANGED='huelith-video-deliveries-changed';
 const exportsKey='huelith-video-deliveries-v1';
 export function finishedExports():FinishedExport[]{
@@ -26,8 +28,14 @@ export function finishedExports():FinishedExport[]{
     return Array.isArray(saved)?saved.filter(item=>typeof item?.outputPath==='string'&&typeof item.created==='number').slice(0,40):[];
   }catch{return [];}
 }
-export function rememberExport(report:NativeExportReport,name:string,format:string,credits:string,directory?:string):FinishedExport[]{
-  const next=[{...report,id:crypto.randomUUID(),name,format,credits,created:Date.now(),directory},
+export function rememberExport(report:NativeExportReport,name:string,format:string,credits:string,directory?:string,
+  requested?:VideoExportSettings,plannedDurationSeconds?:number):FinishedExport[]{
+  const encoded=requested?.format==='mp4'?{
+    requestedCodec:requested.codec??'h264' as const,requestedBitrate:requested.bitrate,
+    requestedWidth:requested.width,requestedHeight:requested.height,requestedFps:requested.fps,
+    plannedDurationSeconds,
+  }:{};
+  const next=[{...report,...encoded,id:crypto.randomUUID(),name,format,credits,created:Date.now(),directory},
     ...finishedExports().filter(item=>item.outputPath!==report.outputPath)].slice(0,40);
   try{localStorage.setItem(exportsKey,JSON.stringify(next));}catch{/* Keep the in-session entry. */}
   window.dispatchEvent(new CustomEvent(VIDEO_DELIVERIES_CHANGED,{detail:next}));

@@ -26,8 +26,42 @@
   background: var(--app-bg);
   color: var(--text);
   gap: 0;
+  position: relative;
+  isolation: isolate;
   background-image: radial-gradient(ellipse at 28% 0%,color-mix(in srgb,var(--accent) 8%,transparent),transparent 60%);
 }
+.hv-ambient-light {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: clamp(320px, 64vw, 1040px);
+  height: clamp(280px, 60vh, 760px);
+  z-index: -1;
+  pointer-events: none;
+  contain: strict;
+  opacity: 0;
+  transform: translate3d(-120%, -120%, 0);
+  background: radial-gradient(ellipse, color-mix(in srgb,var(--accent) 38%,transparent) 0%,
+    color-mix(in srgb,var(--accent) 16%,transparent) 38%, transparent 71%);
+  transition: opacity 360ms ease;
+}
+.hv-ambient-light[data-active] { opacity: .7; will-change: transform,opacity; }
+.app.is-video-studio .hv-workspace > :is(.hv-studio-library,.hv-inspector) {
+  background-color: color-mix(in srgb,var(--hv-e-surface) 96%,transparent);
+}
+.app.is-video-studio .hv-timeline [data-ripple-track] .hv-track-name {
+  box-shadow: inset 3px 0 color-mix(in srgb,var(--accent) 70%,transparent);
+}
+.app.is-video-studio .hv-statusbar .hv-selection-summary {
+  color: var(--text);
+  padding-inline-end: 10px;
+  border-inline-end: 1px solid var(--hv-e-line);
+}
+.app.is-video-studio :is(.hv-timeline-primary,.hv-player-transport,.hv-library-tabs) button:active:not(:disabled) {
+  background-color: var(--hv-e-selected);
+  box-shadow: inset 0 1px 5px #0004;
+}
+.app.is-video-studio .hv-clip.is-selected .hv-grip { background-color: color-mix(in srgb,var(--accent) 59%,transparent); }
+@media (prefers-reduced-motion: reduce) { .hv-ambient-light { display: none; } }
 .app.is-video-studio .hv-studio-titlebar {
   background: linear-gradient(112deg, var(--title-bg), color-mix(in srgb, var(--title-bg) 85%, var(--accent)));
   border-bottom: 1px solid var(--hv-e-line);
@@ -234,6 +268,10 @@
 .app.is-video-studio .hv-timeline-primary button { min-height: 30px; }
 .app.is-video-studio .hv-timeline-primary .hv-tb-sep { height: 17px; opacity: .55; }
 .app.is-video-studio .hv-track-name { box-shadow: 1px 0 0 var(--hv-e-line-faint); }
+.app.is-video-studio .hv-track[data-collapsed=true] { min-height: 32px; }
+.app.is-video-studio .hv-track-name { border-left: 2px solid var(--hv-track-color,transparent); }
+.app.is-video-studio .hv-track-drag:not(:disabled) { cursor: grab; touch-action: none; }
+.app.is-video-studio .hv-track-drag:active { cursor: grabbing; }
 .app.is-video-studio .hv-track:nth-child(even) .hv-track-lane {
   background-color: color-mix(in srgb,var(--accent) 2%,transparent);
 }
@@ -387,4 +425,23 @@
   outline-offset:2px;
 }
 .app.is-video-studio .hv-studio-theme-button svg {font-size:18px;color:var(--accent)}
+.app.is-video-studio .hv-pivot-controls {display:flex;align-items:center;gap:10px;border:1px solid var(--hv-e-line);border-radius:8px;padding:8px;margin:8px 0;color:var(--text)}
+.app.is-video-studio .hv-pivot-controls legend {font-size:11px;color:var(--muted);padding:0 4px}
+.app.is-video-studio .hv-pivot-grid {display:grid;grid-template-columns:repeat(3,20px);gap:2px}
+.app.is-video-studio .hv-pivot-grid button {width:20px;min-width:20px;height:20px;min-height:20px;padding:0;border-radius:4px}
+.app.is-video-studio .hv-pivot-grid button[aria-pressed="true"] {background:var(--accent);color:var(--bg)}
+.app.is-video-studio .hv-pivot-controls label {display:flex;align-items:center;gap:4px;font-size:11px}
+.app.is-video-studio .hv-pivot-controls input {width:54px;background:var(--hv-e-raised);color:var(--text);border:1px solid var(--hv-e-line);border-radius:5px;padding:4px}
+.app.is-video-studio .hv-cache-status {font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.app.is-video-studio .hv-audio-crossfade {
+  position:absolute;z-index:7;bottom:2px;transform:translateX(-50%);height:15px;padding:0 3px;
+  display:grid;place-items:center;border-radius:4px;border:1px solid var(--accent-line);
+  background:var(--hv-e-raised);color:var(--accent);font-size:12px;cursor:ew-resize;touch-action:none;
+}
+.app.is-video-studio .hv-audio-crossfade.is-applied {
+  background:linear-gradient(165deg,var(--hv-e-raised) 38%,var(--accent-line) 42%,var(--hv-e-selected) 48%);
+}
+.app.is-video-studio .hv-audio-crossfade:is(:hover,:focus-visible) {background:var(--hv-e-selected);outline:1px solid var(--accent)}
+.app.is-video-studio .hv-card-image > img.hv-card-motion {position:absolute;inset:0;opacity:0;pointer-events:none}
+.app.is-video-studio .hv-card-image > img.hv-card-motion.is-ready {opacity:1}
 @media(max-width:1050px){.app.is-video-studio .hv-studio-theme-button span{display:none}.app.is-video-studio .hv-studio-theme-button{padding:6px;min-width:32px}}

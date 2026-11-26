@@ -2,9 +2,10 @@ import type { Recording } from './audio-catalogue';
 import { createFilterEffect,VIDEO_TEMPORAL_KINDS } from './effects/catalog';
 import type { VideoEffect } from './effects/types';
 import { createLibraryVideoEffect } from './effect-previews';
+import {effectVariantExists} from './effect-variants';
 import {frameTime} from './timeline-grid';
 import { motionKeys } from './motion';
-import { addMediaClip, MAX_TIMELINE, MIN_CLIP, type VideoAsset, type VideoClip, type VideoTimeline, type VideoTrack } from './timeline';
+import { addMediaClip, MAX_TIMELINE, MAX_VIDEO_TRACKS, MIN_CLIP, type VideoAsset, type VideoClip, type VideoTimeline, type VideoTrack } from './timeline';
 import { createEffectTransition, TRANSITION_LOOKUP } from './transitions';
 import {AUTHORED_TRANSITION_LOOKUP} from './transition-recipes';
 import { presetClipPatch, type UserVideoPreset } from './user-presets';
@@ -29,17 +30,22 @@ export const BASIC_TRANSITIONS = ['cross-dissolve', 'wipe', 'slide'] as const;
 
 export type VideoLibraryCard =
   | { kind: 'asset' | 'text' | 'graphic' | 'sticker' | 'filter' | 'transition' | 'motion' | 'composition'; id: string }
-  | { kind: 'effect'; id: VideoEffect['kind'] }
+  | { kind: 'effect'; id: VideoEffect['kind'];variation?:string }
   | { kind: 'recording'; recording: Recording; stopPreview?: () => void }
   | { kind: 'preset'; preset: UserVideoPreset; chooseMedia?: (time: number) => void };
 
 export type TimelineDropHit = { trackId: string; clipId?: string; time: number; edgeWindow: number };
 export type TimelineDrop = { kind: 'apply' | 'insert'; trackId: string; clipId?: string; time: number; transition?:TransitionDrop };
 
+export function libraryCatalogKey(card:VideoLibraryCard):string|undefined {
+  if(card.kind==='effect')return `effect:${card.id}${card.variation?':'+card.variation:''}`;
+  if('id' in card&&['filter','transition','text','sticker'].includes(card.kind))return card.kind+':'+card.id;
+}
+
 function canApply(card: VideoLibraryCard, clip: VideoClip, track: VideoTrack): boolean {
   if (track.locked || track.kind === 'audio') return false;
   switch (card.kind) {
-    case 'effect': return card.id!=='cutout';
+    case 'effect': return card.id!=='cutout'&&(!card.variation||effectVariantExists(card.variation));
     case 'filter': return true;
     case 'transition': case 'motion': return !clip.adjustment;
     case 'preset':
@@ -87,7 +93,7 @@ export function applyLibraryClipCard(timeline: VideoTimeline, card: VideoLibrary
   let patch: Partial<VideoClip>;
   switch (card.kind) {
     case 'effect':
-      patch = { effects: [...clip.effects ?? [], createLibraryVideoEffect(card.id)] };
+      patch = { effects: [...clip.effects ?? [], createLibraryVideoEffect(card.id,card.variation)] };
       break;
     case 'filter': {
       const filter = createFilterEffect(card.id);
@@ -173,7 +179,7 @@ export function placeLibraryMedia(timeline: VideoTimeline, asset: VideoAsset, at
   let track = direct ? dropTrack : kind === 'video' ? available.at(-1) : available[0];
   let tracks = timeline.tracks;
   if (!track) {
-    if (tracks.length >= 24) throw Error('Free a track before placing this card.');
+    if (tracks.length >= MAX_VIDEO_TRACKS) throw Error('Free a track before placing this card.');
     if (dropIndex < 0 && !asset.sticker && !eligible.length && tracks.some(item => item.kind === kind && item.locked)) {
       throw Error(`Unlock a ${kind} track before inserting media.`);
     }

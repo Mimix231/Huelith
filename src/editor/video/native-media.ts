@@ -7,6 +7,8 @@ import {overlapRenderAndEncode} from './export-pipeline';
 import {awaitExportStage,captureEncodedFramePreview} from './export-liveness';
 import {frameSignature,verifyFirstFrameFidelity,type FrameSignature} from './export-fidelity';
 import type {VolumeKey} from './studio-types';
+import type {AudioBus} from './audio-dynamics';
+import type {Mp4VideoCodec,Mp4EncoderInput} from './encoding-options';
 
 export type MediaCapabilities = {
   available: boolean; backend: string; videoDecode: boolean; h264Mp4Encode: boolean;
@@ -14,12 +16,13 @@ export type MediaCapabilities = {
 };
 export type NativeVideoInfo = {
   width: number; height: number; frameRateNumerator: number; frameRateDenominator: number;
-  pixelFormat: string; duration100ns: number | null;
+  displaySize?: [number,number];
+  pixelFormat: string; duration100ns: number | null; codec?: 'h264' | 'hevc' | null;
 };
 export type NativePreviewFrame = { width: number; height: number; rgba: number[] };
 export type NativeExportReport = {
   outputPath: string; framesWritten: number; width: number; height: number;
-  fps: number; elapsedMs: number; backend: string; audioIncluded: boolean;
+  fps: number; elapsedMs: number; backend: string; audioIncluded: boolean; outputBytes?: number;
 };
 export const isNativeMediaDesktop = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -34,6 +37,22 @@ export const probeNativeMedia = (path: string): Promise<NativeVideoInfo> =>
   invoke('media_probe_file', { path });
 export const decodeNativePreview = (path: string): Promise<NativePreviewFrame> =>
   invoke('media_decode_preview', { path });
+export type SavedMp4={report:NativeExportReport;signature?:FrameSignature};
+export type Mp4Published=(saved:SavedMp4)=>Promise<void>;
+
+export async function verifySavedMp4(settings:Parameters<typeof verifyEncodedVideo>[0],saved:SavedMp4):Promise<void>{
+  const {report,signature}=saved;
+  try{
+    const info=await awaitExportStage('Probing the finished MP4',()=>probeNativeMedia(report.outputPath),75000);
+    verifyEncodedVideo(settings,report,info);
+    const decoded=await awaitExportStage('Decoding the finished MP4',()=>decodeNativePreview(report.outputPath),75000);
+    if(!decoded.width||!decoded.height||decoded.rgba.length!==decoded.width*decoded.height*4)
+      throw Error('The exported MP4 has no decodable first frame.');
+    if(signature)verifyFirstFrameFidelity(signature,decoded);
+  }catch(cause){
+    throw Error(`MP4 saved at ${report.outputPath}, but verification failed: ${String(cause)}`);
+  }
+}
 export const exportNativeTestPattern = (
   outputPath: string, width: number, height: number, fps: number, seconds: number,
 ): Promise<NativeExportReport> =>
@@ -96,24 +115,27 @@ export const encodeNativeRgbaSequence = (
 
 import type {ChannelMode,VoiceTreatment} from './voice-processing';
 import type {ParameterKey} from './parameter-keys';
+import type {AudioBlend} from './audio-crossfade';
 export type NativeGainLayer = {
   offset:number;duration:number;volume:number;fadeIn:number;fadeOut:number;
   busGain?:number;
+  duckIndexed?:boolean;
   keys?:VolumeKey[];
   pan?:number;panKeys?:ParameterKey[];
   duck?:{start:number;end:number;amount:number;attack:number;release:number}[];
+  crossfades?:AudioBlend[];
 };
 export type NativeAudioSource = {
   path:string;start:number;sourceIn:number;duration:number;volume:number;fadeIn:number;fadeOut:number;required:boolean;
   pan?:number;
-  id?:string;assetId?:string;trackId?:string;sourceMap?:SourceTimeKey[];gainLayers?:NativeGainLayer[];
-  channelMode?:ChannelMode;voice?:VoiceTreatment;voiceOffset?:number;
+  id?:string;assetId?:string;trackId?:string;sourceMap?:SourceTimeKey[];maintainPitch?:boolean;gameplayAccents?:boolean;gainLayers?:NativeGainLayer[];
+  channelMode?:ChannelMode;voice?:VoiceTreatment;voiceOffset?:number;buses?:AudioBus[];
 };
 export type AudioAnalysis = { hasAudio:boolean; waveform:number[]; beats:number[] };
 export function analyzeNativeAudio(path:string,duration:number,sourceIn=0,sourceDuration=duration):Promise<AudioAnalysis> {
   return invoke('media_analyze_audio',{path,duration,sourceIn,sourceDuration});
 }
-export type NativeStreamSettings = {outputPath:string;width:number;height:number;fps:number;frameCount:number;bitrate?:number;audio?:NativeAudioSource[]};
+export type NativeStreamSettings = {outputPath:string;width:number;height:number;fps:number;frameCount:number;bitrate?:number;codec?:Mp4VideoCodec;encoderInput?:Mp4EncoderInput;audio?:NativeAudioSource[]};
 /** Actual timings returned by the Rust MF encoding worker per accepted frame.
  * The names are intentionally distinct: WriteSample is submission, not proof
  * that the GPU has completed encoding the output bitstream.
@@ -137,7 +159,7 @@ export async function streamNativeVideo(settings:NativeStreamSettings,render:(fr
   onProgress:(completed:number,total:number,metrics?:ExportFrameTelemetry)=>void,signal?:AbortSignal,
   diagnostics?:()=>{sourceMs:number;compositeMs:number;staticReuse:boolean;sourceBackend?:string},
   /** Pure sequential decision: only when the entire previous composited frame is identical. */
-  reusePrevious?:(index:number)=>boolean):Promise<NativeExportReport>{
+  reusePrevious?:(index:number)=>boolean,onPublished?:Mp4Published):Promise<NativeExportReport>{
   if(!isNativeMediaDesktop())throw Error('Native export requires the Windows desktop application.');
   signal?.throwIfAborted();
   if(settings.frameCount<1)throw Error('The export has no video frames.');
@@ -205,6 +227,7 @@ export async function streamNativeVideo(settings:NativeStreamSettings,render:(fr
           readbackMs:frame.readbackMs,envelopeMs:frame.envelopeMs,
           encodeMs,native,sourceMs:frame.sourceMs,compositeMs:frame.compositeMs,
           staticReuse:frame.staticReuse,sourceBackend:frame.sourceBackend,
+          rgbaBytes:frame.reuse?0:settings.width*settings.height*4,reusedFrame:frame.reuse,
           previewDataUrl:frame.previewDataUrl});
       },()=>{},
     );
@@ -213,17 +236,10 @@ export async function streamNativeVideo(settings:NativeStreamSettings,render:(fr
     // Native publication is atomic. From here cancellation cannot reverse it.
     signal?.removeEventListener('abort',cancel);
     onProgress(settings.frameCount,settings.frameCount,{phase:'verifying'});
-    try{
-      const info=await awaitExportStage('Probing the finished MP4',()=>probeNativeMedia(result.outputPath),75000);
-      verifyEncodedVideo(settings,result,info);
-      const decoded=await awaitExportStage('Decoding the finished MP4',()=>decodeNativePreview(result.outputPath),75000);
-      if(!decoded.width||!decoded.height||decoded.rgba.length!==decoded.width*decoded.height*4)
-        throw Error('The exported MP4 has no decodable first frame.');
-      if(referenceSignature)verifyFirstFrameFidelity(referenceSignature,decoded);
-    }catch(cause){
-      throw Error(`MP4 saved at ${result.outputPath}, but verification failed: ${String(cause)}. The file has been preserved; inspect it before exporting to a new destination.`);
-    }
-    onProgress(settings.frameCount,settings.frameCount,{phase:'verified'});
+    const saved={report:result,signature:referenceSignature};
+    await onPublished?.(saved);
+    await verifySavedMp4(settings,saved);
+    onProgress(result.framesWritten,settings.frameCount,{phase:'verified',elapsedMs:result.elapsedMs});
     return result;
   }catch(error){await invoke('media_cancel_export',{id}).catch(()=>{});throw error;}
   finally{signal?.removeEventListener('abort',cancel);}

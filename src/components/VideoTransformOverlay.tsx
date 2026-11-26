@@ -1,4 +1,4 @@
-import { useRef, type PointerEvent } from 'react';
+import { useMemo,useRef, type PointerEvent } from 'react';
 import { clipCrop, fittedSize, footagePlacement, motionCovers } from '../editor/video/clip-layout';
 import {sourceTimeAt} from '../editor/video/clip-timing';
 import {manualTransformAt,transformAt,transformEdit} from '../editor/video/motion';
@@ -27,7 +27,7 @@ export default function VideoTransformOverlay({ clip, asset, time, width, height
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<{id:number;mode:Mode;initial:Transform;base:Transform;x:number;y:number;rect:DOMRect}|null>(null);
   const local = Math.max(0, time - clip.start);
-  const transform = transformAt(clip, local);
+  const transform = transformAt(clip, local,width/height);
   const crop = clipCrop(asset, clip);
   const sourceTime=sourceTimeAt(clip,local);
   const smart=asset&&clip.smart?.revision===(asset.revision??0)?clip.smart:undefined;
@@ -43,6 +43,17 @@ export default function VideoTransformOverlay({ clip, asset, time, width, height
   const rx = Math.min(width * .49, (onEditText?width*(clip.textStyle?.width??.75):fitted.width) * transform.scale / 2);
   const ry = Math.min(height * .42, fitted.height * transform.scaleY / 2);
   const handle = Math.max(4, Math.min(width, height) * .018);
+  const motionGuide=useMemo(()=>{
+    const times=[...new Set((clip.keyframes??[]).filter(key=>(key.parameter==='x'||key.parameter==='y')&&key.time<=clip.duration).map(key=>key.time))].sort((a,b)=>a-b);
+    if(times.length<2)return undefined;
+    const point=(time:number)=>{
+      const pose=manualTransformAt(clip,time);
+      return [width*(.5+pose.x+(clip.anchorX??.5)-.5),height*(.5+pose.y+(clip.anchorY??.5)-.5)];
+    };
+    const start=times[0],end=times[times.length-1];
+    const path=Array.from({length:81},(_,index)=>point(start+(end-start)*index/80));
+    return {path:path.map(point=>point.join(',')).join(' '),keys:times.map(point)};
+  },[clip,width,height]);
 
   function start(event: PointerEvent<SVGElement>, mode: Mode) {
     if (event.button !== 0 || !svg.current || drag.current) return;
@@ -57,7 +68,12 @@ export default function VideoTransformOverlay({ clip, asset, time, width, height
     if (!current || current.id !== event.pointerId) return;
     const { initial, base, rect } = current;
     const dx = (event.clientX - current.x) / rect.width, dy = (event.clientY - current.y) / rect.height;
-    const cx = rect.left + rect.width * (.5 + initial.x), cy = rect.top + rect.height * (.5 + initial.y);
+    const theta=initial.rotation*Math.PI/180;
+    const pivotX=((clip.anchorX??.5)-.5)*initial.scale*(clip.flipX?-1:1);
+    const pivotY=((clip.anchorY??.5)-.5)*initial.scaleY*(clip.flipY?-1:1);
+    const usePivot=current.mode==='scale'||current.mode==='rotate';
+    const cx = rect.left + rect.width * (.5 + initial.x+(usePivot?Math.cos(theta)*pivotX-Math.sin(theta)*pivotY*height/width:0));
+    const cy = rect.top + rect.height * (.5 + initial.y+(usePivot?Math.sin(theta)*pivotX*width/height+Math.cos(theta)*pivotY:0));
     const x = current.x - cx, y = current.y - cy;
     if(current.mode==='width'){
       const ratio=Math.abs(event.clientX-cx)/Math.max(1,Math.abs(x));
@@ -93,8 +109,20 @@ export default function VideoTransformOverlay({ clip, asset, time, width, height
   }
 
   const handlers = { onPointerMove: move, onPointerUp: finish, onPointerCancel: finish, onLostPointerCapture: finish };
+  const pivotX=((clip.anchorX??.5)-.5)*width*transform.scale*(clip.flipX?-1:1);
+  const pivotY=((clip.anchorY??.5)-.5)*height*transform.scaleY*(clip.flipY?-1:1);
   return <svg className="hv-transform-overlay" ref={svg} viewBox={`0 0 ${width} ${height}`} aria-label="Clip transform handles">
+    {motionGuide&&<g pointerEvents="none" aria-label="Clip motion path">
+      <polyline points={motionGuide.path} fill="none" stroke="#c8a7ff" strokeWidth="2"
+        strokeDasharray="5 4" vectorEffect="non-scaling-stroke"/>
+      {motionGuide.keys.map(([x,y],index)=><circle key={index} cx={x} cy={y} r={handle*.32} fill="#161226"
+        stroke="#c8a7ff" vectorEffect="non-scaling-stroke"/>)}
+    </g>}
     <g transform={`translate(${centerX} ${centerY}) rotate(${transform.rotation})`}>
+      <g transform={`translate(${pivotX} ${pivotY})`} pointerEvents="none" aria-label="Transform pivot">
+        <circle r={handle*.45} fill="#10102099" stroke="#cfb7ff" vectorEffect="non-scaling-stroke"/>
+        <path d={`M${-handle*.7},0H${handle*.7}M0,${-handle*.7}V${handle*.7}`} stroke="#cfb7ff" vectorEffect="non-scaling-stroke"/>
+      </g>
       <rect className="hv-transform-move" x={-rx} y={-ry} width={rx * 2} height={ry * 2} fill="transparent"
         stroke="#cfb7ff" vectorEffect="non-scaling-stroke" onPointerDown={event => start(event, 'move')} onDoubleClick={onEditText} {...handlers} />
       {showGuide&&placement.tracked&&<rect x={tx-tw/2} y={ty-th/2} width={tw} height={th} stroke="#79f4d7" strokeDasharray="4 3"

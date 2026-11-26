@@ -4343,7 +4343,7 @@
       "kind": "effects",
       "id": "sig_2",
       "file": "thumbnails/effects/sig_2.webp",
-      "sha256": "d8fe4ba00b9c7a14cde301342149d22d11d77ea0f881f3ac700903155c953380",
+      "sha256": "78b8f3de533e15f75a884911559d28ac17492f00e14b408e7fedc0fc8956bdfc",
       "amount": 83,
       "color": "#17112c",
       "parameters": {
@@ -4351,12 +4351,12 @@
         "turbulence": 62,
         "opacity": 75
       },
-      "source": "cutout",
+      "source": "base",
       "renderWidth": 960,
       "renderHeight": 540,
       "change": {
-        "rgb": 0.32,
-        "area": 0.012,
+        "rgb": 6.108,
+        "area": 0.5662,
         "alpha": 0
       },
       "opaquePreview": {
@@ -20471,97 +20471,145 @@
       "kind": "motion",
       "id": "fade-in",
       "file": "thumbnails/motion/fade-in.webp",
-      "sha256": "e1e193d33b6a5448003393f0950adc448d5089adc171a4fd1f942e0d85ed2370"
+      "sha256": "e1e193d33b6a5448003393f0950adc448d5089adc171a4fd1f942e0d85ed2370",
+      "motionFile": "thumbnails/animated/motion/fade-in.webp",
+      "motionSha256": "310be71574691d49b028cda5038fdfd538cf9f3ff623b5cf3588ba03cb3a0fd8",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "rise-in",
       "file": "thumbnails/motion/rise-in.webp",
-      "sha256": "a5cfac9aa11c151296c04f51ba48c324990d4396ebd67aec3be4459cd518b2d2"
+      "sha256": "a5cfac9aa11c151296c04f51ba48c324990d4396ebd67aec3be4459cd518b2d2",
+      "motionFile": "thumbnails/animated/motion/rise-in.webp",
+      "motionSha256": "d6253c89011f454ada0f88af750b0712510db7ab0c70db49c3b08696875e672a",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "drop-in",
       "file": "thumbnails/motion/drop-in.webp",
-      "sha256": "345fcd0735c01a69a935c6f7cc277d1dd30bc28481f1ec2d53c63fb2f08cbacd"
+      "sha256": "345fcd0735c01a69a935c6f7cc277d1dd30bc28481f1ec2d53c63fb2f08cbacd",
+      "motionFile": "thumbnails/animated/motion/drop-in.webp",
+      "motionSha256": "882572377daf2299d3bbe909d9f8e21d80c509a5f1f59b18c1780aac61147f11",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "slide-left",
       "file": "thumbnails/motion/slide-left.webp",
-      "sha256": "d5e074c5d38c4ee8c62c1fb8af344359b9855b8af1b37394cac3da529727f870"
+      "sha256": "d5e074c5d38c4ee8c62c1fb8af344359b9855b8af1b37394cac3da529727f870",
+      "motionFile": "thumbnails/animated/motion/slide-left.webp",
+      "motionSha256": "45093ad9b2aed558834308d6e5334f00f4ffdb9af45481d538e9c8a51ad96076",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "slide-right",
       "file": "thumbnails/motion/slide-right.webp",
-      "sha256": "6ed897113d25d5af6a1ff5833524210b06a65e219f5b6400173b94a139f69bc3"
+      "sha256": "6ed897113d25d5af6a1ff5833524210b06a65e219f5b6400173b94a139f69bc3",
+      "motionFile": "thumbnails/animated/motion/slide-right.webp",
+      "motionSha256": "1221c1804bde2f61ce6895a58c4633ed96a2493852411009264feaf4a3892df2",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "zoom-in",
       "file": "thumbnails/motion/zoom-in.webp",
-      "sha256": "497bdd5d16e721f27fedb4ed2ac9b929f41c5e6331a0e89f805a7dd0d3ceb0af"
+      "sha256": "497bdd5d16e721f27fedb4ed2ac9b929f41c5e6331a0e89f805a7dd0d3ceb0af",
+      "motionFile": "thumbnails/animated/motion/zoom-in.webp",
+      "motionSha256": "f4ba8a854f4d7fae36a67678b985b3c32ab84e4951cf70ede943dc6350fd55b2",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "spin-in",
       "file": "thumbnails/motion/spin-in.webp",
-      "sha256": "1040704db130adf47fa0b327208b05330470daa98bff6262b94a15ac81b7ce45"
+      "sha256": "1040704db130adf47fa0b327208b05330470daa98bff6262b94a15ac81b7ce45",
+      "motionFile": "thumbnails/animated/motion/spin-in.webp",
+      "motionSha256": "74bac05d8ff77ab4341a480a627462fbc0b55c3e5527d14763062eddd1b32a6a",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "pop-in",
       "file": "thumbnails/motion/pop-in.webp",
-      "sha256": "38241823061df458c8dca74223a5464dbfd728f0e4f504e8f0e0ef0597fea904"
+      "sha256": "38241823061df458c8dca74223a5464dbfd728f0e4f504e8f0e0ef0597fea904",
+      "motionFile": "thumbnails/animated/motion/pop-in.webp",
+      "motionSha256": "b0e637697d0b3609ea2b3a0fa655eccf111a036f26e899b90ce90eef4e60f4f6",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "fade-out",
       "file": "thumbnails/motion/fade-out.webp",
-      "sha256": "e1e193d33b6a5448003393f0950adc448d5089adc171a4fd1f942e0d85ed2370"
+      "sha256": "e1e193d33b6a5448003393f0950adc448d5089adc171a4fd1f942e0d85ed2370",
+      "motionFile": "thumbnails/animated/motion/fade-out.webp",
+      "motionSha256": "2a17eaafc290d6e1831f571fbff18ce4dfc12fed87548524cf5ce07a4f88c473",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "rise-out",
       "file": "thumbnails/motion/rise-out.webp",
-      "sha256": "d65fe696b2f2d0030d7b166d22bdc5c2cd45e71e7506bf6cca233d53e08f3f45"
+      "sha256": "d65fe696b2f2d0030d7b166d22bdc5c2cd45e71e7506bf6cca233d53e08f3f45",
+      "motionFile": "thumbnails/animated/motion/rise-out.webp",
+      "motionSha256": "4476c58090726af744b16bc45021a90ed8da2f14bc5d8c3ce62c8382694d0252",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "zoom-out",
       "file": "thumbnails/motion/zoom-out.webp",
-      "sha256": "23ebdc2bc3b1a180a09553c49330b1019515808c689e980d847b16bd7ecb8a52"
+      "sha256": "23ebdc2bc3b1a180a09553c49330b1019515808c689e980d847b16bd7ecb8a52",
+      "motionFile": "thumbnails/animated/motion/zoom-out.webp",
+      "motionSha256": "eecc14d7e016de2907546b0f745e4ae68dac25ffc47f429143436147c6115c9e",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "spin-out",
       "file": "thumbnails/motion/spin-out.webp",
-      "sha256": "2ea62819e878fd476f43ad0600d9eeb66977202d5d4d4d15087df86c8945f407"
+      "sha256": "2ea62819e878fd476f43ad0600d9eeb66977202d5d4d4d15087df86c8945f407",
+      "motionFile": "thumbnails/animated/motion/spin-out.webp",
+      "motionSha256": "2faa3b7bb721105ce8a911c953084883c00d240a4e118ea1e21fcaf0e479fbc1",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "slow-zoom",
       "file": "thumbnails/motion/slow-zoom.webp",
-      "sha256": "c6d7edc2b180b6f27408db40fdc5c2fc8a826eff1fcb2a6b4a3d1419ce15a416"
+      "sha256": "c6d7edc2b180b6f27408db40fdc5c2fc8a826eff1fcb2a6b4a3d1419ce15a416",
+      "motionFile": "thumbnails/animated/motion/slow-zoom.webp",
+      "motionSha256": "e89511876efe4ad23dc690cee290f87597afa7561bbac3d8120b1880c973265c",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "pan-left",
       "file": "thumbnails/motion/pan-left.webp",
-      "sha256": "9e7d0d1eca3a962408608f27ce6b2682feb402045813504f33a32b43b2b7361d"
+      "sha256": "9e7d0d1eca3a962408608f27ce6b2682feb402045813504f33a32b43b2b7361d",
+      "motionFile": "thumbnails/animated/motion/pan-left.webp",
+      "motionSha256": "1196b6a129b7b5bacf4662b830d20ad02e2ffc77b5e1a75a971f5a25d5431298",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "breathe",
       "file": "thumbnails/motion/breathe.webp",
-      "sha256": "91d528c8464c7f2ce7f20ce037dab5b3625ab8f9b53029785b529889c682f20d"
+      "sha256": "91d528c8464c7f2ce7f20ce037dab5b3625ab8f9b53029785b529889c682f20d",
+      "motionFile": "thumbnails/animated/motion/breathe.webp",
+      "motionSha256": "5f4bced0d5b73cc4af6e957ef9fa67a1442fa831df49a650a4ee8267b35e6035",
+      "motionFrames": 11
     },
     {
       "kind": "motion",
       "id": "sway",
       "file": "thumbnails/motion/sway.webp",
-      "sha256": "7fc09f5d374b5e1973a5ba2ecc88678471214690464363a52dbe65cba96ed41c"
+      "sha256": "7fc09f5d374b5e1973a5ba2ecc88678471214690464363a52dbe65cba96ed41c",
+      "motionFile": "thumbnails/animated/motion/sway.webp",
+      "motionSha256": "37db30ad3fe9c28f12fbf6bc022ab2122dbe0d5016a06ff65eeef12cb9c48336",
+      "motionFrames": 11
     },
     {
       "kind": "animation",

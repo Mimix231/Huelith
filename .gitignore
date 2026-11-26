@@ -17,3 +17,4 @@ zips/
 
 # Full BiRefNet ONNX input is distributed with the installer, not committed to Git.
 /src-tauri/resources/models/birefnet/model.onnx
+/src-tauri/resources/speech/Release/cuda/

@@ -13,11 +13,21 @@ function loadNativePng(overrides={}){
   const module={exports:{}};
   new Function('require','module','exports',compiled)((id)=>{
     if(id==='./native-frame-renderer')return {
-      nativePreviewPlan:async(timeline,width,height,fps)=>({timeline,width,height,fps}),
+      nativePreviewPlan:async(timeline,width,height,fps)=>{
+        if(overrides.incompatible)throw Error('This effect needs compatibility rendering.');
+        return {timeline,width,height,fps};
+      },
       renderNativeTimelinePng:async(plan,time)=>{frames.push([plan,time]);if(overrides.fail)throw Error('Native reader failed');return bytes;},
     };
     if(id==='@tauri-apps/plugin-dialog')return {save:async options=>{saved.push(options);return overrides.cancel?null:'/test/frame.png';}};
     if(id==='@tauri-apps/plugin-fs')return {writeFile:async (path,bytes)=>written.push([path,bytes])};
+    if(overrides.incompatible){
+      if(id==='./preview-render-contract')return {createVideoRenderContract:(timeline,width,height,fps)=>({timeline,width,height,fps})};
+      if(id==='./preview-media-sources')return {PreviewMediaSources:class{close(){frames.push('closed');}}};
+      if(id==='./preview-frame-compositor')return {renderBrowserPreviewFrame:async(plan,time)=>{
+        frames.push([plan,time]);return {toBlob(callback,format){assert.equal(format,'image/png');callback(new Blob([bytes]));}};
+      }};
+    }
     throw Error('Unexpected module '+id);
   },module,module.exports);
   return {api:module.exports,saved,written,frames,bytes};
@@ -38,8 +48,14 @@ test('cancelling the native PNG save does not render',async()=>{
   const ctx=loadNativePng({cancel:true});assert.equal(await ctx.api.saveTimelineFramePng(request(),true),null);
   assert.equal(ctx.frames.length,0);
 });
-test('native PNG decoder failure is not disguised by a browser fallback',async()=>{
+test('PNG capture preserves the native decode error if both compositors fail',async()=>{
   const ctx=loadNativePng({fail:true});await assert.rejects(ctx.api.renderTimelinePng(request()),/Native reader failed/);
+});
+test('saving a compatibility effect captures a full resolution compositor frame',async()=>{
+  const ctx=loadNativePng({incompatible:true});
+  assert.equal(await ctx.api.saveTimelineFramePng(request(),true),'/test/frame.png');
+  assert.deepEqual(ctx.frames,[[{timeline:request().timeline,width:1920,height:1080,fps:30},98/30],'closed']);
+  assert.deepEqual(ctx.written[0][1],ctx.bytes);
 });
 test('PNG naming sanitizes Windows path characters and validates bounds',async()=>{
   const ctx=loadNativePng();assert.equal(ctx.api.framePngFilename('Huelith: A/B?',3.27,30),'Huelith_ A_B_-frame-00-00-03-267.png');

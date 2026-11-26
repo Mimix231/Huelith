@@ -69,47 +69,58 @@ function gpuHardMask(clip:VideoClip):boolean{
   return mask.feather===0&&!mask.featherKeys?.length&&!mask.keys?.feather?.length&&
     (mask.rotation??0)===0&&!mask.keys?.rotation?.length;
 }
-export function gpuSimpleClip(clip:VideoClip,asset:VideoAsset|undefined):asset is VideoAsset{
+export function gpuSimpleClip(clip:VideoClip,asset:VideoAsset|undefined,time?:number):asset is VideoAsset{
   return !!asset&&!asset.missing&&(asset.kind==='video'||asset.kind==='image')&&
     (!clip.blendMode||clip.blendMode==='source-over')&&
     gpuHardMask(clip)&&!clip.chromaKey&&!clip.smart&&!clip.adjustment&&
     !clip.compound&&!clip.shape&&!clip.caption&&!clip.grade&&
-    (!clip.effects?.some(effect=>effect.enabled)||!!gpuColorFilter(clip))&&!clip.transitionIn&&!clip.transitionOut;
+    (!clip.effects?.some(effect=>effect.enabled)||!!gpuColorFilter(clip))&&idleGpuTransitions(clip,time);
 }
-function gpuOverlayClip(clip:VideoClip):boolean{
+function idleGpuTransitions(clip:VideoClip,time:number|undefined):boolean {
+  return (!clip.transitionIn||time!==undefined&&time>=clip.start+clip.transitionIn.duration)&&
+    (!clip.transitionOut||time!==undefined&&time<clip.start+clip.duration-clip.transitionOut.duration);
+}
+function gpuOverlayClip(clip:VideoClip,time:number):boolean{
   return (!clip.blendMode||clip.blendMode==='source-over')&&gpuHardMask(clip)&&
     !clip.chromaKey&&!clip.smart&&!clip.adjustment&&!clip.compound&&staticOverlayTreatment(clip)&&
-    !clip.transitionIn&&!clip.transitionOut&&
-    !clip.caption&&!clip.textStyle?.reveal;
+    idleGpuTransitions(clip,time)&&!clip.textStyle?.reveal;
+}
+
+// Asset and track identity are immutable during playback. Reusing these maps
+// avoids rebuilding them 60 times/second on large cut-heavy gameplay timelines.
+const gpuAssetIndexes=new WeakMap<VideoRenderContract['timeline']['assets'],Map<string,VideoAsset>>();
+const gpuTrackIndexes=new WeakMap<VideoRenderContract['timeline']['tracks'],Map<string,VideoRenderContract['timeline']['tracks'][number]>>();
+function gpuAssets(assets:VideoRenderContract['timeline']['assets']){
+  let lookup=gpuAssetIndexes.get(assets);
+  if(!lookup){lookup=new Map(assets.map(asset=>[asset.id,asset]));gpuAssetIndexes.set(assets,lookup);}
+  return lookup;
+}
+function gpuTracks(tracks:VideoRenderContract['timeline']['tracks']){
+  let lookup=gpuTrackIndexes.get(tracks);
+  if(!lookup){lookup=new Map(tracks.map(track=>[track.id,track]));gpuTrackIndexes.set(tracks,lookup);}
+  return lookup;
 }
 
 export function gpuFrameGraph(contract:VideoRenderContract,time:number):GpuFrameGraph|null{
   if(contract.version!==1||!finite(time)||time<0)return null;
   if(authoredTransitions(contract.timeline,contract.fps).some(span=>time>=span.start&&time<span.end))return null;
   const visible=visibleVideoOperations(contract,time);
-  const assets=new Map(contract.timeline.assets.map(asset=>[asset.id,asset]));
-  const tracks=new Map(contract.timeline.tracks.map(track=>[track.id,track]));
+  const assets=gpuAssets(contract.timeline.assets);
+  const tracks=gpuTracks(contract.timeline.tracks);
   const layers:GpuSourceLayer[]=[];
   for(const {clip} of visible){
     const opacity=opacityAt(clip,time);
     if(!finite(opacity))return null;
-    if(opacity<=0)continue;
     const asset=assets.get(clip.assetId??'');
+    // A fade can be completely black on its first frame. Retain the eligible
+    // video operation there so a contiguous decoder can hand off on the cut.
+    if(opacity<=0&&!(clip.fadeIn>0&&time-clip.start<1/contract.fps&&asset?.kind==='video'&&gpuSimpleClip(clip,asset,time)))continue;
     const title=tracks.get(clip.trackId)?.kind==='title'||!asset;
     const kind:GpuSourceLayer['kind']=clip.shape?'shape':title?'text':'media';
-    if(kind==='media'?!gpuSimpleClip(clip,asset):!gpuOverlayClip(clip))return null;
+    if(kind==='media'?!gpuSimpleClip(clip,asset,time):!gpuOverlayClip(clip,time))return null;
     if(kind==='text'&&!clip.title)return null;
     if(kind==='media'&&title)return null;
     const localTime=time-clip.start;
-    if(kind==='media'&&gpuColorFilter(clip)){
-      // Filtering the intermediate project frame precedes clip transforms.
-      // Fractional resampling after a nonlinear LUT requires that intermediate
-      // texture, so keep the reference path for these transformed filter clips.
-      const t=transformAt(clip,localTime);
-      if(t.scale!==1||t.scaleY!==1||t.rotation!==0||
-        Math.abs(t.x*contract.width-Math.round(t.x*contract.width))>1e-6||
-        Math.abs(t.y*contract.height-Math.round(t.y*contract.height))>1e-6)return null;
-    }
     layers.push({id:clip.id,clip,asset:kind==='media'?asset??null:null,kind,
       identity:clip.id,localTime,opacity,
       sourceTime:Math.max(0,sourceTimeAt(clip,localTime)),
@@ -133,7 +144,7 @@ export function gpuLayerGeometry(layer:GpuSourceLayer,width:number,height:number
     Math.min(width/contentWidth,height/contentHeight);
   const fittedX=fit==='stretch'?1:ratio*contentWidth/width;
   const fittedY=fit==='stretch'?1:ratio*contentHeight/height;
-  const transform=transformAt(layer.clip,layer.localTime);
+  const transform=transformAt(layer.clip,layer.localTime,width/height);
   const theta=transform.rotation*Math.PI/180;
   const positionScale:[number,number,number,number]=[
     transform.x,transform.y,
@@ -156,5 +167,21 @@ export function gpuLayerGeometry(layer:GpuSourceLayer,width:number,height:number
 export function gpuUniformBytes(geometry:GpuLayerGeometry):Float32Array{
   return new Float32Array([...geometry.positionScale,...geometry.rotationOpacity,
     ...geometry.sourceRect,...geometry.maskRect,...geometry.maskFlags]);
+}
+
+/** The reference raster applies the LUT to fitted pixels before resampling
+ * them again for the clip's transform. A nonlinear LUT cannot be moved past
+ * that second sampling step. Prepare a separate project-sized GPU pass. */
+export function gpuFilterPass(layer:GpuSourceLayer,geometry:GpuLayerGeometry,width:number,height:number):
+    {source:GpuLayerGeometry;output:GpuLayerGeometry}|undefined {
+  const [x,y,scaleX,scaleY]=geometry.positionScale;
+  const [, ,fittedX,fittedY]=geometry.maskFlags;
+  if(Math.abs(scaleX)===fittedX&&Math.abs(scaleY)===fittedY&&geometry.rotationOpacity[1]===0&&
+    Math.abs(x*width-Math.round(x*width))<1e-6&&Math.abs(y*height-Math.round(y*height))<1e-6)return;
+  return {
+    source:{...geometry,positionScale:[0,0,fittedX,fittedY],rotationOpacity:[1,0,1,width/height],
+      maskFlags:[0,0,fittedX,fittedY]},
+    output:gpuLayerGeometry({...layer,kind:'shape'},width,height,width,height),
+  };
 }
 

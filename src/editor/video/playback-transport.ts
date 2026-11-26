@@ -10,6 +10,10 @@ export class VideoPlaybackTransport {
   private clock: () => number;
   private waitingForAudio = false;
   private epoch = 0;
+  private startRequestedAt = 0;
+  private firstFrameDelay?:number;
+  private audioClockDelay?:number;
+  private underruns=0;
   private firstVideoFrame?:{ready:Promise<boolean>;finish:(ready:boolean)=>void};
 
   constructor(private readonly now = () => performance.now()) { this.clock=now; }
@@ -23,6 +27,10 @@ export class VideoPlaybackTransport {
     this.loop = loop;
     this.clock=this.now;
     this.startedAt = this.clock();
+    this.startRequestedAt = this.now();
+    this.firstFrameDelay=undefined;
+    this.audioClockDelay=undefined;
+    this.underruns=0;
     this.running = true;
     this.waitingForAudio=bufferAudio&&direction===1;
     this.epoch++;
@@ -39,6 +47,11 @@ export class VideoPlaybackTransport {
   get waiting(){return this.waitingForAudio;}
   get advancing(){return this.running&&!this.waitingForAudio&&this.clock()>=this.startedAt;}
   get end(){return this.duration;}
+  /** Measured from the transport start request to a ready video frame. */
+  get firstFrameStartupMs():number|undefined{return this.firstFrameDelay;}
+  /** Measured until the audible output clock starts advancing. */
+  get audioStartupMs():number|undefined{return this.audioClockDelay;}
+  get audioUnderruns(){return this.underruns;}
 
   awaitFirstFrame(generation:number):Promise<boolean>{
     if(!this.running||generation!==this.epoch)return Promise.resolve(false);
@@ -47,6 +60,7 @@ export class VideoPlaybackTransport {
 
   firstFrameReady(generation:number){
     if(generation!==this.epoch)return;
+    if(this.firstFrameDelay===undefined)this.firstFrameDelay=Math.max(0,this.now()-this.startRequestedAt);
     this.firstVideoFrame?.finish(true);
     this.firstVideoFrame=undefined;
   }
@@ -62,11 +76,18 @@ export class VideoPlaybackTransport {
     this.startedAt=when*1000;
     this.clock=()=>clock()*1000;
     this.waitingForAudio=false;
+    if(this.audioClockDelay===undefined)this.audioClockDelay=Math.max(0,this.now()-this.startRequestedAt);
     return true;
   }
 
   holdForAudio(generation:number,time=this.time()){
     if(this.running&&generation===this.epoch){this.origin=time;this.waitingForAudio=true;}
+  }
+
+  audioBufferExhausted(generation:number,time:number){
+    if(!this.running||generation!==this.epoch)return;
+    if(!this.waitingForAudio)this.underruns++;
+    this.holdForAudio(generation,time);
   }
 
   continueWithoutAudio(generation:number){
@@ -75,6 +96,7 @@ export class VideoPlaybackTransport {
     this.clock=this.now;
     this.startedAt=this.clock();
     this.waitingForAudio=false;
+    if(this.audioClockDelay===undefined)this.audioClockDelay=Math.max(0,this.now()-this.startRequestedAt);
   }
 
   time(): number {
@@ -97,10 +119,12 @@ export class VideoPlaybackTransport {
   }
 }
 
+export const MAX_ELEMENT_PLAYBACK_RATE=16;
+
 export function synchronizedPlaybackRate(actual: number, target: number, rate: number): number {
   const drift = target - actual;
   const correction = Math.abs(drift) > .015 ? Math.max(-.03, Math.min(.03, drift * .15)) : 0;
-  return Math.max(.0625, Math.min(16, rate * (1 + correction)));
+  return Math.max(.0625, Math.min(MAX_ELEMENT_PLAYBACK_RATE, rate * (1 + correction)));
 }
 
 export function needsPlaybackSeek(actual: number, target: number, rate: number): boolean {

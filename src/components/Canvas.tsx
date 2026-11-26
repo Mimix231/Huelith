@@ -1,5 +1,6 @@
 import { isAnimationPlayback } from '../editor/fx';
 import { loadPreferences, PREFERENCES_EVENT } from '../settings/preferences';
+import {THEME_IDENTITIES} from '../settings/theme-catalog';
 import { frameDocument } from '../editor/animation';
 import {
   useCallback,
@@ -223,6 +224,7 @@ export default function Canvas({ onError }: CanvasProps) {
   const penDocumentId = useRef<string | null>(null);
 
   const doc = useEditor(state => activeTab(state).doc);
+  const workspace=useEditor(state=>state.workspace);
   const tool = useEditor(state => state.tool);
   const zoom = useEditor(state => state.zoom);
   const pan = useEditor(state => state.pan);
@@ -260,9 +262,11 @@ export default function Canvas({ onError }: CanvasProps) {
   useEffect(() => {
     window.addEventListener('huelith-worker-fallback', invalidate);
     window.addEventListener('huelith-studio-preview', invalidate);
+    window.addEventListener('huelith-fonts-updated', invalidate);
     return () => {
       window.removeEventListener('huelith-worker-fallback', invalidate);
       window.removeEventListener('huelith-studio-preview', invalidate);
+      window.removeEventListener('huelith-fonts-updated', invalidate);
     };
   }, [invalidate]);
 
@@ -374,16 +378,17 @@ export default function Canvas({ onError }: CanvasProps) {
     ctx.clearRect(0, 0, size.width, size.height);
     ctx.translate(size.width / 2 + pan.x - doc.width * zoom / 2, size.height / 2 + pan.y - doc.height * zoom / 2);
     ctx.scale(zoom, zoom);
+    const artboardRadius=Math.min(doc.width/4,doc.height/4,(THEME_IDENTITIES[workspace].radius+3)/zoom);
     ctx.save();
     ctx.shadowColor = 'rgba(0,0,0,.45)';
     ctx.shadowBlur = 24 / zoom;
     ctx.fillStyle = 'rgba(0,0,0,.18)';
-    ctx.fillRect(0, 0, doc.width, doc.height);
+    ctx.beginPath();ctx.roundRect(0,0,doc.width,doc.height,artboardRadius);ctx.fill();
     ctx.restore();
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, 0, doc.width, doc.height);
+    ctx.roundRect(0,0,doc.width,doc.height,artboardRadius);
     ctx.clip();
     if (doc.background === 'transparent') drawChecker(ctx, doc.width, doc.height, checkerSize);
     else {
@@ -689,7 +694,7 @@ export default function Canvas({ onError }: CanvasProps) {
     };
     paintFrame.current();
     return () => { paintFrame.current = () => {}; };
-  }, [doc, size, zoom, pan, grid, snap, rulers, checkerSize, draft, drawing, selectedShapeId, selectedNodeIndex, selection, tool, fxBypassLayerId, creativePanelOpen, selectedCreativeId, creativePreview, creativeDrawMode, textEdit?.id, textEdit?.layerId, invalidate]);
+  }, [doc, workspace, size, zoom, pan, grid, snap, rulers, checkerSize, draft, drawing, selectedShapeId, selectedNodeIndex, selection, tool, fxBypassLayerId, creativePanelOpen, selectedCreativeId, creativePreview, creativeDrawMode, textEdit?.id, textEdit?.layerId, invalidate]);
 
   function paintInkGesture(current: DrawGesture): void {
     const original=current.inkSource, points=current.inkPoints, settings=current.inkSettings;

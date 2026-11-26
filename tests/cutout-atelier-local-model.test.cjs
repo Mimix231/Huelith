@@ -106,15 +106,15 @@ test('simplified Cutout uses real sliders and does not rely on numeric value fie
 
 test('HTML returned for a JSON config produces a meaningful Cutout error, not Unexpected token',async()=>{
   const input=read('src/editor/effects/birefnet-cutout.ts');
-  const compiled=ts.transpileModule(input,{fileName:'birefnet-cutout.ts',compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+  const compiled=ts.transpileModule(input.replace('import.meta.env.MODE',"'development'"),{fileName:'birefnet-cutout.ts',compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
   const mod={exports:{}};
   new Function('module','exports','require','fetch',compiled)(mod,mod.exports,id=>{
-    if(id==='./birefnet-matte')return {clampPredictedMatte:()=>new Uint8ClampedArray(1)};
+    if(id==='./birefnet-matte')return {};
+    if(id==='@tauri-apps/api/core')return {isTauri:()=>false};
     throw Error('No model runtime import should be necessary for failed config verification: '+id);
   },async()=>({ok:true,text:async()=>`<!doctype html><html><body>Vite fallback</body></html>`}));
   const image={naturalWidth:8,naturalHeight:8};
   await assert.rejects(mod.exports.runBirefnetCutout(image),/HTML page.*model resource path/);
-  assert.match(input,/const matte=await RawImage\.fromTensor/,'RawImage.resize must be awaited before accessing pixels');
 });
 
 

@@ -27,3 +27,12 @@
    animation:none!important;transition:none!important;transform:none!important;
  }
 }
+
+.hv-focus-font-warning {
+  padding: 6px 10px;
+  font-size: 10px;
+  color: #ffe6aa;
+  background: #3b2d24;
+  border: 1px solid #917348;
+  border-radius: 6px;
+}

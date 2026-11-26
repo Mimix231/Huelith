@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "resources": {
+      "../node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime.dll": "models/birefnet/native/onnxruntime.dll",
+      "../node_modules/onnxruntime-node/bin/napi-v3/win32/x64/DirectML.dll": "models/birefnet/native/DirectML.dll",
+      "../third-party-licenses/onnxruntime-MIT.txt": "models/birefnet/native/LICENSE-ONNX-Runtime.txt",
+      "../third-party-licenses/onnxruntime-1.21-ThirdPartyNotices.txt": "models/birefnet/native/ONNX-Runtime-ThirdPartyNotices.txt",
+      "../third-party-licenses/DirectML/": "models/birefnet/native/DirectML-licenses/"
+    }
+  }
+}

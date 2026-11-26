@@ -22,9 +22,10 @@ test('never reuse processed source-video frames or animated images',()=>{
   assert.equal(reusable({...base,assetId:'missing'}),false);
   assert.equal(reusable({...base,trackId:'titles'},{assets:[{...timeline.assets[0],kind:'video'}]}),false);
 });
-test('protect dynamic transforms, captions, masks, grades and compound footage',()=>{
+test('reuse pre-transform title pixels but protect dynamic pixel treatments',()=>{
+  for(const change of [{keyframes:[{parameter:'x',time:0,value:0}]},{animation:{incoming:{id:'fade',start:0,duration:1}}}])
+    assert.equal(reusable({...base,...change}),true,'Composition applies transform animation after the cached raster');
   for(const change of [
-    {keyframes:[{time:0,x:0}]},{animation:{kind:'fade'}},
     {caption:{words:[{start:0,end:1,text:'x'}]}},
     {mask:{keys:{x:[{time:0,value:0}]}}},{mask:{featherKeys:[{time:0,value:0}]}},
     {grade:{keys:{exposure:[{time:0,value:0}]}}},{grade:{mask:{keys:{feather:[{time:0,value:0}]}}}},
@@ -46,9 +47,15 @@ test('protect temporal and time-varying video effects and parameter keyframes',(
   assert.equal(reusable({...base,grade:{keys:{exposure:[]}}}),true);
   assert.equal(reusable({...base,effects:[{kind:'glow',enabled:true,amount:100,mask:{keys:{feather:[]}}}]}),true);
 });
-test('image data is copied onto a safe ArrayBuffer backed view before constructing ImageData',()=>{
+test('the cutout matte provides owned, ArrayBuffer-backed RGBA for ImageData',()=>{
   const text=fs.readFileSync(path.join(root,'src/components/CutoutWorkspace.tsx'),'utf8');
-  assert.match(text,/new ImageData\(new Uint8ClampedArray\(matteToRgba\(alpha\)\),w,h\)/);
+  assert.match(text,/new ImageData\(matteToRgba\(alpha\),w,h\)/);
+  const {matteToRgba}=loadTypeScript(path.join(root,'src/editor/effects/birefnet-matte.ts'));
+  const alpha=new Uint8ClampedArray([127]);
+  const rgba=matteToRgba(alpha);
+  assert.equal(Object.prototype.toString.call(rgba.buffer),'[object ArrayBuffer]');
+  assert.notEqual(rgba.buffer,alpha.buffer);
+  assert.deepEqual([...rgba],[255,255,255,127]);
 });
 test('BiRefNet runtime config uses optional WASM backend and forbids remote model fallback',()=>{
   const text=fs.readFileSync(path.join(root,'src/editor/effects/birefnet-cutout.ts'),'utf8');

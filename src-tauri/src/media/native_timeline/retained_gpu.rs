@@ -1,7 +1,8 @@
 //! Production GPU composition. Resources belong to one timeline render thread.
 //! Sources and output remain full resolution; only the encoder's final RGBA
 //! transfer returns to CPU. No JSON pixel arrays or WebView round trips.
-use std::{collections::{HashMap,HashSet},sync::Arc};
+use std::{collections::{HashMap,HashSet},sync::{Arc,mpsc}};
+pub(super) struct Submitted {buffer:wgpu::Buffer,submission:wgpu::SubmissionIndex,ready:mpsc::Receiver<Result<(),wgpu::BufferAsyncError>>}
 
 #[derive(Clone)]
 pub(super) struct Layer {
@@ -17,7 +18,7 @@ struct Texture {
 }
 pub(super) struct Renderer {
     device:wgpu::Device,queue:wgpu::Queue,pipeline:wgpu::RenderPipeline,
-    sampler:wgpu::Sampler,output:wgpu::Texture,download:wgpu::Buffer,
+    sampler:wgpu::Sampler,output:wgpu::Texture,downloads:Vec<wgpu::Buffer>,
     width:u32,height:u32,stride:u32,layers:HashMap<String,Texture>,
     cubes:HashMap<String,wgpu::Texture>,pub adapter:String,
 }
@@ -79,11 +80,11 @@ impl Renderer {
                 usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_SRC,view_formats:&[],
             });
             let stride=(width*4+255)&!255;
-            let download=device.create_buffer(&wgpu::BufferDescriptor{
+            let downloads=(0..3).map(|_|device.create_buffer(&wgpu::BufferDescriptor{
                 label:Some("Retained encoder readback"),size:stride as u64*height as u64,
                 usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
-            });
-            let mut renderer=Self{device,queue,pipeline,sampler,output,download,width,height,stride,
+            })).collect();
+            let mut renderer=Self{device,queue,pipeline,sampler,output,downloads,width,height,stride,
                 layers:HashMap::new(),cubes:HashMap::new(),adapter:info.name};
             renderer.cube("",&[[0.,0.,0.,1.]],1);
             if let Some(error)=renderer.device.pop_error_scope().await{return Err(error.to_string());}
@@ -102,6 +103,11 @@ impl Renderer {
         self.cubes.insert(key.to_owned(),texture);
     }
     pub fn render(&mut self,layers:&[Layer],background:[u8;3])->Result<Vec<u8>,String>{
+        let submitted=self.submit(layers,background)?;self.readback(submitted)
+    }
+    /// Queue a complete frame without waiting for a GPU/CPU round trip. Three
+    /// staging buffers permit later frames to execute while earlier ones map.
+    pub fn submit(&mut self,layers:&[Layer],background:[u8;3])->Result<Submitted,String>{
         if layers.len()>24{return Err("Too many GPU layers".into());}
         let bytes:usize=layers.iter().map(|l|l.pixels.len()).sum();
         if bytes>256*1024*1024{return Err("Scene exceeds the retained GPU source budget".into());}
@@ -113,12 +119,17 @@ impl Renderer {
             }
         }
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result=self.render_inner(layers,background);
+        let buffer=self.downloads.pop().ok_or("GPU readback queue is full")?;
+        let result=self.render_inner(layers,background,&buffer);
         let validation=pollster::block_on(self.device.pop_error_scope());
-        if let Some(error)=validation{return Err(error.to_string());}
-        result
+        if let Some(error)=validation{self.downloads.push(buffer);return Err(error.to_string());}
+        let submission=result?;
+        let (tx,ready)=mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read,move|result|{let _=tx.send(result);});
+        self.device.poll(wgpu::Maintain::Poll);
+        Ok(Submitted{buffer,submission,ready})
     }
-    fn render_inner(&mut self,layers:&[Layer],background:[u8;3])->Result<Vec<u8>,String>{
+    fn render_inner(&mut self,layers:&[Layer],background:[u8;3],download:&wgpu::Buffer)->Result<wgpu::SubmissionIndex,String>{
         let visible:HashSet<_>=layers.iter().map(|l|l.id.as_str()).collect();
         self.layers.retain(|id,_|visible.contains(id.as_str()));
         // Retain only the visible/lookahead graph's cubes, bounding long edits.
@@ -176,16 +187,17 @@ impl Renderer {
             for layer in layers {pass.set_bind_group(0,&self.layers[&layer.id].group,&[]);pass.draw(0..6,0..1);}
         }
         encoder.copy_texture_to_buffer(self.output.as_image_copy(),wgpu::ImageCopyBuffer{
-            buffer:&self.download,layout:wgpu::ImageDataLayout{offset:0,bytes_per_row:Some(self.stride),rows_per_image:Some(self.height)},
+            buffer:download,layout:wgpu::ImageDataLayout{offset:0,bytes_per_row:Some(self.stride),rows_per_image:Some(self.height)},
         },self.output.size());
-        self.queue.submit(Some(encoder.finish()));
-        let slice=self.download.slice(..);let (tx,rx)=std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read,move|result|{let _=tx.send(result);});
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv().map_err(|_|"GPU readback closed")?.map_err(|e|e.to_string())?;
+        Ok(self.queue.submit(Some(encoder.finish())))
+    }
+    pub fn readback(&mut self,submitted:Submitted)->Result<Vec<u8>,String>{
+        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(submitted.submission));
+        submitted.ready.recv().map_err(|_|"GPU readback closed")?.map_err(|e|e.to_string())?;
+        let slice=submitted.buffer.slice(..);
         let map=slice.get_mapped_range();let mut pixels=Vec::with_capacity(self.width as usize*self.height as usize*4);
         for row in map.chunks_exact(self.stride as usize){pixels.extend_from_slice(&row[..self.width as usize*4]);}
-        drop(map);self.download.unmap();
+        drop(map);submitted.buffer.unmap();self.downloads.push(submitted.buffer);
         Ok(pixels)
     }
 }

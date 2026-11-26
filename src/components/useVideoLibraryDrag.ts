@@ -10,6 +10,7 @@ type Options = {
   sceneKey: string;
   resolve: (card: VideoLibraryCard, hit: TimelineDropHit) => TimelineDrop | undefined;
   drop: (card: VideoLibraryCard, target: TimelineDrop) => void;
+  organize?: (assetId:string,bin:string)=>void;
 };
 type Gesture = {
   pointerId: number; source: HTMLElement; card: VideoLibraryCard; name: string;
@@ -18,7 +19,7 @@ type Gesture = {
   artwork?: DragArtwork;
 };
 type DragArtwork = { image: string } | { backgroundImage: string; backgroundPosition: string; backgroundSize: string };
-type Hover = { name: string; kind: VideoLibraryCard['kind']; artwork?: DragArtwork; target?: TimelineDrop };
+type Hover = { name: string; kind: VideoLibraryCard['kind']; artwork?: DragArtwork; target?: TimelineDrop; bin?:string };
 
 function cardArtwork(source: HTMLElement): DragArtwork | undefined {
   const image = source.querySelector('img');
@@ -78,6 +79,11 @@ export function useVideoLibraryDrag(options: Options) {
 
   useEffect(() => {
     let frame = 0;
+
+    function binAt(current:Gesture){
+      if(current.card.kind!=='asset'||!latest.current.organize)return;
+      return document.elementFromPoint(current.x,current.y)?.closest<HTMLElement>('[data-video-bin]')?.dataset.videoBin;
+    }
 
     function hitAt(current: Gesture) {
       const { scroll, timeAt, pixelsPerSecond, resolve } = latest.current;
@@ -143,12 +149,13 @@ export function useVideoLibraryDrag(options: Options) {
           line.current.style.height = `${lane.height}px`;
         }
       }
-      setHover(previous => previous?.name === current.name && previous.target?.kind === target?.kind &&
+      const bin=binAt(current);
+      setHover(previous => previous?.name === current.name && previous.bin===bin && previous.target?.kind === target?.kind &&
         previous.target?.clipId === target?.clipId && previous.target?.trackId === target?.trackId &&
         previous.target?.transition?.placement===target?.transition?.placement &&
         previous.target?.transition?.start===target?.transition?.start &&
         previous.target?.transition?.end===target?.transition?.end
-        ? previous : { name: current.name, kind: current.card.kind, artwork: current.artwork, target });
+        ? previous : { name: current.name, kind: current.card.kind, artwork: current.artwork, target,bin });
       frame = requestAnimationFrame(update);
     }
 
@@ -156,6 +163,7 @@ export function useVideoLibraryDrag(options: Options) {
       const current = gesture.current;
       if (!current) return;
       const target = !cancelled && current.active && current.source.isConnected ? hitAt(current)?.target : undefined;
+      const bin=!cancelled&&current.active&&current.source.isConnected?binAt(current):undefined;
       gesture.current = null;
       cancelAnimationFrame(frame);
       if (current.active) {
@@ -165,7 +173,8 @@ export function useVideoLibraryDrag(options: Options) {
         if (line.current) line.current.hidden = true;
       }
       if (current.source.hasPointerCapture(current.pointerId)) current.source.releasePointerCapture(current.pointerId);
-      if (target) latest.current.drop(current.card, target);
+      if(bin!==undefined&&current.card.kind==='asset')latest.current.organize?.(current.card.id,bin);
+      else if (target) latest.current.drop(current.card, target);
     }
 
     function move(event: PointerEvent) {

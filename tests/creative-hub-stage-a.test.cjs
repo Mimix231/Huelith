@@ -14,6 +14,8 @@ function hub() {
     localStorage:{ getItem:k=>local.get(k)??null,setItem:(k,v)=>local.set(k,v)},
     window:{dispatchEvent:e=>events.push(e.type)}, Event:class { constructor(type){this.type=type;} },
     require:id=>{if(id==='./types')return {isDocument:value=>value?.format==='huelith' && Array.isArray(value.layers)};
+      if(id==='./music/project')return {isMusicProject:value=>value?.format==='huelith-music'&&value?.version===1};
+      if(id==='./video/publishing')return require('./helpers/load-typescript.cjs').loadTypeScript(path.join(projectRoot,'src/editor/video/publishing.ts'));
       if(id==='./video/timeline')return {isVideoTimeline:value=>value && Array.isArray(value.assets) && Array.isArray(value.tracks) && Array.isArray(value.clips)};
       throw new Error(id);},
   };
@@ -58,7 +60,8 @@ test('recent project metadata includes dimensions, fps, sorted recent and remova
 test('Stage A wiring preserves existing renderers and makes project types explicit',()=>{
   const src=fs.readFileSync(path.join(projectRoot,'src/App.tsx'),'utf8');
   assert.match(src,/onCreate=\{startNew\}/);assert.match(src,/onOpenRecent=\{entry/);
-  assert.match(src,/videoProject \? <VideoWorkspace/);assert.match(src,/!newVideo &&/);
+  assert.match(src,/<VideoWorkspace project=\{videoProject\}/);assert.match(src,/!newVideo &&/);
+  assert.match(src,/hidden=\{frameWorkspace\}/);
   assert.match(src,/<Canvas onError=\{handleError\}/);
   const file=fs.readFileSync(path.join(projectRoot,'src/editor/files.ts'),'utf8');
   assert.match(file,/migrateLegacyEffects/);assert.match(file,/openCreativeProject/);
@@ -102,7 +105,7 @@ test('unsaved Stage A video projects participate in the native close guard',()=>
   assert.match(source,/tabs\.filter\(tab => tab\.dirty\)\.length \+ \(extraDirty \? 1 : 0\)/);
   assert.match(source,/await onSaveExtra\(\)/);
   const app=fs.readFileSync(path.join(projectRoot,'src/App.tsx'),'utf8');
-  assert.match(app,/extraDirty=\{Boolean\(videoProject && !videoSaved\)\}/);
+  assert.match(app,/extraDirty=\{Boolean\(\(videoProject && !videoSaved\) \|\| \(musicProject && !musicSaved\)\)\}/);
   assert.match(app,/beforeunload/);
 });
 

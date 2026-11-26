@@ -5,6 +5,8 @@ import {gradeFromOffset} from './color-tools';
 
 export type SourceTimeKey = { time: number; source: number };
 const EPSILON = 1e-7;
+export const MIN_CLIP_SPEED = .0625;
+export const MAX_CLIP_SPEED = 100;
 
 function segmentAt(keys: readonly SourceTimeKey[], time: number) {
   let lo = 0, hi = keys.length - 1;
@@ -87,11 +89,11 @@ export type SpeedPoint = {at:number;rate:number};
 export function validSpeedCurve(value:unknown):value is SpeedPoint[]{
   if(!Array.isArray(value)||value.length<2||value.length>16||value[0]?.at!==0||value.at(-1)?.at!==1)return false;
   return value.every((point,index)=>point&&Number.isFinite(point.at)&&(!index||point.at>value[index-1].at)
-    &&Number.isFinite(point.rate)&&point.rate>=.0625&&point.rate<=16);
+    &&Number.isFinite(point.rate)&&point.rate>=MIN_CLIP_SPEED&&point.rate<=MAX_CLIP_SPEED);
 }
 
 export function retimeClipCurve(clip:VideoClip,curve:SpeedPoint[],reverse=false):Partial<VideoClip>{
-  if(!validSpeedCurve(curve))throw Error('Space speed points in increasing order and use speeds from 0.0625× to 16×.');
+  if(!validSpeedCurve(curve))throw Error(`Space speed points in increasing order and use speeds from ${MIN_CLIP_SPEED}× to ${MAX_CLIP_SPEED}×.`);
   const [lo, hi] = sourceBounds({ ...clip, holdFrame: undefined });
   const area=curve.slice(1).reduce((sum,point,index)=>sum+(point.at-curve[index].at)*(point.rate+curve[index].rate)/2,0);
   const duration = (hi - lo) / area;
@@ -112,6 +114,7 @@ export function retimeClipCurve(clip:VideoClip,curve:SpeedPoint[],reverse=false)
   const stretch = duration / clip.duration;
   return {
     sourceIn: sourceMap[0].source, sourceMap, speedCurve:curve, holdFrame: undefined, duration,
+    maintainPitch:clip.maintainPitch??!clip.sourceMap,
     fadeIn: clip.fadeIn * stretch, fadeOut: clip.fadeOut * stretch,
     audioFadeIn:clip.audioFadeIn===undefined?undefined:clip.audioFadeIn*stretch,
     audioFadeOut:clip.audioFadeOut===undefined?undefined:clip.audioFadeOut*stretch,
@@ -136,7 +139,7 @@ export function validSourceMap(value: unknown): value is SourceTimeKey[] {
     if (i === 0) continue;
     const previous = value[i - 1] as SourceTimeKey;
     const delta = key.source - previous.source, elapsed = key.time - previous.time;
-    if (elapsed <= 0 || Math.abs(delta / elapsed) > 16.01 || delta === 0 || direction && Math.sign(delta) !== direction) return false;
+    if (elapsed <= 0 || Math.abs(delta / elapsed) > MAX_CLIP_SPEED + .01 || delta === 0 || direction && Math.sign(delta) !== direction) return false;
     direction = Math.sign(delta);
   }
   return true;

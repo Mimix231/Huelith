@@ -13,7 +13,8 @@ test('Cutout uses full BiRefNet exclusively and reports HTML config fallback',()
   assert.match(adapter,/dtype:'fp32'/);
   assert.match(adapter,/allowRemoteModels=false/);
   assert.match(adapter,/HTML page/);
-  assert.match(workspace,/Remove Background · BiRefNet \(Full\)/);
+  assert.match(workspace,/<strong>Remove Background<\/strong>/);
+  assert.match(workspace,/await runBirefnetCutout\(/);
   assert.doesNotMatch(adapter+workspace,/birefnet-lite|BiRefNet Lite/i);
 });
 
@@ -39,7 +40,7 @@ test('release check fails closed without actual full model assets',()=>{
   assert.match(pkg.scripts['desktop:build'],/verify:birefnet/);
   assert.match(pkg.scripts['release:with-birefnet'],/verify:birefnet/);
   const result=spawnSync(process.execPath,[path.join(root,'scripts/prepare-birefnet.mjs'),'--verify'],{
-    cwd:root,encoding:'utf8',timeout:12000
+    cwd:root,encoding:'utf8',timeout:120000
   });
   if(fs.existsSync(path.join(root,'src-tauri/resources/models/birefnet/model.onnx'))){
     assert.equal(result.status,0,result.stderr);

@@ -1,14 +1,15 @@
 import {useEffect,useSyncExternalStore} from 'react';
 import {finishDeliveryRequest,runDeliveryStep,validDeliveryPlan,type DeliveryPlan} from '../editor/video/delivery';
 import {readDeliveries,removeDelivery,saveDeliveryState} from '../editor/video/delivery-journal';
-import type {NativeExportReport} from '../editor/video/native-media';
+import type {NativeExportReport,SavedMp4} from '../editor/video/native-media';
 
 export type VideoJobTask=(signal:AbortSignal,progress:(message:string,fraction?:number)=>void)=>Promise<void>;
-export type VideoJob={id:string;name:string;status:'queued'|'running'|'complete'|'failed'|'cancelled';message:string;fraction?:number;previewDataUrl?:string};
+export type VideoJob={id:string;name:string;status:'queued'|'running'|'complete'|'failed'|'cancelled'|'needs-verification';
+  message:string;fraction?:number;previewDataUrl?:string;savedPath?:string};
 type Entry=VideoJob & {
   projectId:string;created:number;task?:VideoJobTask;plan?:DeliveryPlan;cursor:number;
   controller?:AbortController;persisting?:boolean;delivery?:boolean;
-  report?:NativeExportReport;
+  report?:NativeExportReport;saved?:SavedMp4;
 };
 
 const entries:Entry[]=[],subscribers=new Set<()=>void>();
@@ -20,7 +21,8 @@ const subscribe=(listener:()=>void)=>{
 };
 const getSnapshot=()=>snapshot;
 const publish=()=>{
-  snapshot=entries.map(({id,name,status,message,fraction,previewDataUrl,projectId,delivery})=>({id,name,status,message,fraction,previewDataUrl,projectId,delivery}));
+  snapshot=entries.map(({id,name,status,message,fraction,previewDataUrl,projectId,delivery,saved})=>
+    ({id,name,status,message,fraction,previewDataUrl,projectId,delivery,savedPath:saved?.report.outputPath}));
   for(const listener of subscribers)listener();
 };
 const active=(entry:Entry)=>entry.status==='running'||entry.status==='queued';
@@ -28,8 +30,8 @@ const active=(entry:Entry)=>entry.status==='running'||entry.status==='queued';
 function persist(entry:Entry,initial=false){
   if(!entry.plan)return Promise.resolve();
   if(entry.status==='complete')return removeDelivery(entry.id);
-  const {id,projectId,name,cursor,status,message,plan,created,report}=entry;
-  return saveDeliveryState({id,cursor,status,message,report},initial?{id,projectId,name,plan,created}:undefined);
+  const {id,projectId,name,cursor,status,message,plan,created,report,saved}=entry;
+  return saveDeliveryState({id,cursor,status,message,report,saved},initial?{id,projectId,name,plan,created}:undefined);
 }
 
 function restore(){
@@ -41,8 +43,10 @@ function restore(){
       if(state.cursor===plan.steps.length){void removeDelivery(id).catch(()=>{});continue;}
       const cancelled=state.status==='cancelled';
       const interrupted=state.status==='running'||state.status==='queued';
-      entries.push({id,name,projectId,plan,created,delivery:true,cursor:state.cursor,report:state.report,status:cancelled?'cancelled':'failed',
-        message:interrupted?'Interrupted by app exit. Retry resumes the saved delivery.':state.message});
+      entries.push({id,name,projectId,plan,created,delivery:true,cursor:state.cursor,report:state.report,saved:state.saved,
+        status:state.saved?'needs-verification':cancelled?'cancelled':'failed',
+        message:interrupted?state.saved?'MP4 saved. Retry verification to check the file.':
+          'Interrupted by app exit. Retry resumes the saved delivery.':state.message});
     }
     publish();
   }).catch(()=>{/* A new export reports a storage error if its plan cannot be saved. */});
@@ -65,7 +69,12 @@ function startNext(){
       if(job.plan){
         while(job.cursor<job.plan.steps.length){
           const index=job.plan.steps[job.cursor].index;
-          const rendered=await runDeliveryStep(job.plan,job.cursor,controller.signal,report);
+          const rendered=await runDeliveryStep(job.plan,job.cursor,controller.signal,report,job.saved,async saved=>{
+            job.saved=saved;
+            publish();
+            await persist(job);
+          });
+          job.saved=undefined;
           if(rendered)job.report=rendered;
           job.cursor++;
           if(job.report&&job.plan.steps[job.cursor]?.index!==index){
@@ -80,8 +89,8 @@ function startNext(){
       }
       job.status='complete';job.message=job.message.includes('Export verified')?job.message:'Finished';job.fraction=1;
     }catch(error){
-      job.status=controller.signal.aborted?'cancelled':'failed';
-      job.message=controller.signal.aborted?'Cancelled':String(error).replace(/^Error: /,'');
+      job.status=job.saved?'needs-verification':controller.signal.aborted?'cancelled':'failed';
+      job.message=job.status==='cancelled'?'Cancelled':String(error).replace(/^Error: /,'');
       job.fraction=undefined;
     }finally{
       try{await persist(job);}catch(error){
@@ -121,12 +130,12 @@ function cancel(id:string){
     if(!job.persisting)void persist(job).catch(()=>{});
     publish();
   }
-  if(job?.status==='running'){job.message='Cancelling…';job.controller?.abort();publish();}
+  if(job?.status==='running'&&!job.saved){job.message='Cancelling…';job.controller?.abort();publish();}
 }
 
 function retry(id:string){
   const job=entries.find(item=>item.id===id);
-  if(!job||job.persisting||job.status!=='failed'&&job.status!=='cancelled')return;
+  if(!job||job.persisting||job.status!=='failed'&&job.status!=='cancelled'&&job.status!=='needs-verification')return;
   if(entries.filter(active).length>=12){job.message='The job queue is full. Try again after a job finishes.';publish();return;}
   job.status='queued';job.message='Waiting';job.persisting=!!job.plan;publish();
   if(!job.plan){startNext();return;}

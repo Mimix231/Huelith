@@ -47,3 +47,25 @@
 .hv-export-progress-waiting strong{animation:hv-export-idle-text 1.3s linear infinite}
 @keyframes hv-export-idle-text{to{transform:rotate(-360deg)}}
 @media(prefers-reduced-motion:reduce){.hv-export-progress-waiting,.hv-export-progress-waiting strong{animation:none}}
+
+/* Round 18: codec and bitrate planning within the existing export overlay. */
+.hv-export-size-estimate{display:grid;gap:5px;margin:12px 0 3px;padding:12px 14px;border:1px solid #6c89b663;border-radius:10px;background:linear-gradient(115deg,#223450a0,#26254188)}
+.hv-export-size-estimate strong{font-size:15px;color:#d8f0ff}
+.hv-export-size-estimate span{font-size:12px;color:#c8d9f3}
+.hv-export-size-estimate small{font-size:11px;color:#9eafd1;line-height:1.4}
+
+/* Round 19: optional gameplay bitrate starting points and observed export bytes. */
+.hv19-recommendations{display:grid;gap:8px;border:1px solid #7487ae45;background:#1d2b465c;border-radius:10px;padding:11px 13px}
+.hv19-recommendations>span{color:#d6e6ff;font-size:12px;font-weight:650}
+.hv19-recommendation-buttons{display:flex;gap:6px;flex-wrap:wrap}
+.hv19-recommendation-buttons button{border:1px solid #7381b75c;background:#30416d55;color:#e2e7ff;cursor:pointer;padding:7px 9px;border-radius:8px;font-size:11px;white-space:nowrap}
+.hv19-recommendation-buttons button:hover:not(:disabled){border-color:#af98f5;background:#51458088}
+.hv19-recommendation-buttons button:focus-visible{outline:2px solid #b999f4;outline-offset:2px}
+.hv19-recommendation-buttons button:disabled{opacity:.5;cursor:default}
+.hv19-recommendations>small{font-size:10px;color:#a9b9d6;line-height:1.4}
+.hv19-actual-output{background:#1d423e6b;border:1px solid #71cdb06b;color:#c5f7e6;padding:10px 13px;border-radius:9px;font-size:12px}
+
+.hv19-encoder-tuning{padding:10px 13px;border:1px solid #687da256;border-radius:9px;background:#18243866}
+.hv19-encoder-tuning summary{cursor:pointer;color:#c0d1ee;font-size:12px;font-weight:650}
+.hv19-encoder-tuning[open]{display:grid;gap:10px}
+.hv19-encoder-tuning>small{font-size:10px;line-height:1.55;color:#a9b9d6}

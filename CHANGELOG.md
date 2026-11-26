@@ -1,3 +1,130 @@
+## 2026-11-20 — Video workflow and rendering
+
+- Added GPU-surface export for compatible Windows timelines. Media Foundation decodes and encodes on the same D3D11 device. The existing native and reference renderers handle other compositions. Added content-aware bitrate suggestions and a target-size calculator that accounts for the selected range and AAC audio.
+- Fixed preview starvation after edits, decoder reuse across contiguous cuts, and large-clip slowdown after transitions had finished. Added GPU color filtering before clip transforms, bounded preview frame caching, and playback diagnostics for frame timing, skipped frames, and audio underruns.
+- **26.** Added dynamic track management, offscreen clip virtualization, editable track heights, clip groups, and lock-aware editing. Existing project stacking order is preserved.
+- **27.** Added local caption scopes, cancellable transcription, timing-preserving corrections, cue split and merge, looping and review flags. Existing subtitle export and caption styling remain available.
+- **28.** Added transform pivots, on-canvas motion paths, and ordinary editable keys for motion presets. Clip keyframes and easing can be copied across clips.
+- **29.** Added track gain and pan automation, measured-signal ducking, and independent linked audio/picture trims. The existing preview and export mix consume the same envelopes.
+- **30.** Added media-bin multiselect and card drops, a missing-media list, proxy removal, and portable copies with an asset manifest.
+- **31.** Added display and playback of selection ranges and frame-counted marked or selected exports. Advanced delivery offers resumable alpha PNG sequences and ranged audio.
+- **32.** Added an offline Publishing workspace with English and Dutch drafts, transcript and marker evidence, per-section regeneration, validation, and TXT and JSON packaging.
+- **33.** Verified workflow persistence, large track sets, native export and packaged resources. Added a Windows verification command for a user-supplied project range.
+
+## Round 24 — Creative Suite Refinement & Project Reliability (2026-11-19)
+
+- Added versioned, bounded local Music Studio crash-recovery snapshots and Home screen restore/dismiss controls, including previous revisions; protects unsaved MIDI, mixer, arrangement, and media references without embedding large audio/SF2 files.
+- Fixed Video Editor recovery cleanup so save/dismiss deletes real IndexedDB history keys rather than passing a key-range object to `delete()` (which is invalid).
+- Added Music Studio Project Media Check: verify backed-up recording/audio sources and SoundFont files without re-decoding huge assets, locate missing references and relink directly, and report unused references without deleting media shared with other compositions.
+- Added the same Save As keyboard shortcut (`Ctrl+Shift+S`) for Music and Video as the Image Editor, plus explicit Save As menu actions. Handle edits made while Save As is running without incorrectly marking newer work saved.
+- Added a WAV preflight budget for estimated PCM size, duration, note/audio count and the existing eight-minute/memory ceiling. Ineligible WAV jobs are disabled before allocating the Web Audio offline buffer; no claim of long-form rendering or LUFS mastering.
+- Improved imported-audio startup by checking referenced IDs once, loading only missing buffers in bounded pairs, deduplicating concurrent decodes, avoiding redundant native-buffer copies, and preventing late old decodes or failures from overriding newly relinked recordings.
+- Refused incomplete timeline playback when referenced audio is missing while still allowing the user to import/relink other audio files; MIDI audition and microphone capture remain usable in recovery situations.
+- Kept existing dockable Music Studio modes, audio/mixer DSP, recording workflow, music-to-video links, video preview/flicker fixes, and H.264/HEVC native export intact. Added regression tests and a Windows release verification script.
+
+## Round 23 — Music Studio Recording & Sampling (2026-11-19)
+
+- Added real audio assets, sample/recording tracks, non-destructive arrangement clips, waveform display, trim/split/move, fades/gain, and audio relinking.
+- Routed imported/recorded audio through the existing live Music Mixer and offline WAV renderer alongside SoundFont MIDI tracks.
+- Added unmonitored Web AudioWorklet PCM microphone recording, repeated-take worklet registration reuse, bounded chunk storage, safe tail flush, and a WAV recovery fallback when asset persistence fails.
+- Added MIDI-to-audio freeze/unfreeze, preserving the original editable MIDI and transferring track automation to the dry frozen stem's audio track.
+- Validated replacement-file duration before overwriting an existing asset, protecting edited clips and preserving their referenced IDs.
+- Added Round 23 regression tests and a Windows acceptance script. Audio source bytes remain outside the version-1 Music project JSON; video engine is unchanged.
+
+## 2026-11-19 — Round 22 · Music Mixer and Mastering
+
+- Configurable three-band EQ, dynamics, wet/dry effects, aux returns and master trim/limiter on one shared live/offline Web Audio graph.
+- Resizable and searchable processor workflow with effect ordering, bypass, parameter controls, routing and per-project persistence.
+- Add Send A / Send B keyframe automation, peak/RMS meters, grouped fader undo, and optional WAV sample-peak normalization.
+- Prevent mixer parameter changes from regenerating MIDI event lists every frame. Native video render/export remains untouched.
+
+## 2026-11-19 — Round 21 video preview flicker/startup continuation
+- Playback generations now interrupt unfinished paused-edit frames in the preview queue; changing the authored timeline revision interrupts stale playback work without aborting ordinary frame coalescing.
+- Initial React effects share one preview submission even when a cut and playhead seek happen in the same commit.
+- WebGPU adapter and shader initialization is deferred until the first Canvas2D reference frame is visible; GPU device loss reveals the CPU frame before disposing the swapchain.
+- Preview audio does not start from a pending first GPU submission; it waits for initial GPU queue completion.
+- Next-cut decoder warmup is bounded to two near-future decode needs and deferred until a current-frame image is already displayed.
+- Added more regression tests, startup diagnostics, and a synthetic queue-handoff benchmark.
+
+## 2026-11-19 — Round 21 Video Preview Flicker & Startup Hotfix
+- Stabilized a single visible presentation surface across WebGPU and Canvas2D-backed reference frames; eliminated per-frame canvas visibility swaps during title editing/transitions.
+- Prevented React canvas backing-size changes from clearing in-progress frames and made Auto preview resolution a stable 50%; explicit Full is available.
+- Removed duplicate first-frame render on mount and reused a verified paused frame at playback startup.
+- Smoothed playback audio startup with bounded refill ticks and interactive AudioContext latency.
+- Fixed a failed-frame key getting permanently stuck in the preview queue; retries use a 150ms cooldown.
+- Deduplicated font preloads during text drag; added decoder-open, seek, first-frame and audio-start timing metrics.
+- Added extended GPU/CPU handoff and startup regression tests and Windows verification script.
+
+## 2026-11-19 — Round 21 video playback performance hotfix
+- Reuse idle source decoders across split/trim clip identities while preserving separate decoders for simultaneous media layers.
+- Fix scoped temporal-history clip identity eviction within the preview decoder budget.
+- Use hardware-decoder drift correction rather than frequent GOP-invalidating seeks during continuous playback; always seek precisely on paused edits and source changes.
+- Pre-index video and overlay prewarming so playback does not rescan hundreds of clips on every rendered frame.
+- Cache authored transitions and media/track lookups by immutable scene revision.
+- Keep unchanged preview-audio mixer sessions across sample-equivalent plain splits; fades, automation, voice processing and time-mapped clips remain distinct.
+- Reuse time-invariant still/title processing across cut and trim operations; moving footage remains per-frame.
+- Reduce video-grade scope event updates from the video frame cadence to approximately 10 FPS during playback, with ordinary paused updates unaffected.
+- Add test coverage, a synthetic compilation benchmark and Windows verification steps. The native high-speed MP4 export path is unchanged.
+
+## 2026-11-19 — Round 21: Music Studio Workspace Reconstruction & Instrument Browser
+- Reorganized Music Studio into Compose (Arrangement + large Piano Roll), full-height Piano Roll, full-height Mixer, and dedicated interactive Sound Design.
+- Added navigation/context transitions, keyboard-friendly modes, compact toolbar, a one-click Create MIDI Pattern action, and expandable composition tools.
+- Added an instrument library modal with search, source-bank/category filtering, favorites, pagination, and real SF2 preset audition; removed the misleading fake Instrument Palette and static sample/loop cards.
+- Updated default docked panel proportions, preserved floating/resizable windows and per-project preferences, and fixed cross-project floating geometry persistence.
+- Corrected SF2 web import accessibility from non-SoundFont browser tabs; instrument overlay respects Escape and focus return.
+- Added reduced-motion support and Round 21 instrument/browser/visual regression tests.
+
+## 2026-11-19 — Music Studio Round 20
+- Fixed Windows atomic saving of `huelith-music` v1 project documents.
+- Home screen calls the application Music, not Fourth Workspace.
+- Added multi-note piano editing, keyboard copy/paste/undo/redo, quantization, scale and chord tools, arpeggiator, transposition and adjustable velocity.
+- Added resizable, per-project Music Studio panels with keyboard splitters, reset and existing floating/dockable windows. Isolated Music Studio copy/cut/paste from Image Editor global clipboard handlers.
+- Replaced mixer auxiliary/master decorative bars with measured WebAudio levels.
+
+## 2026-11-19 — Round 19 MP4 export optimization
+- Fixed `isMp4VideoCodec` TS2304 in video delivery validation.
+- Added three encoder input negotiation modes (auto/NV12/compatible), shared across export dialogs and native Media Foundation.
+- Added codec-specific gameplay bitrate recommendations and measured-output size forecasting from similar earlier exports.
+- Verified actual H.264/HEVC compressed codec subtype and output size after MP4 finalization, with no claimed hardware speedups without measurement.
+- Added opt-in Windows native encoder throughput tests and Round 19 regression tests.
+
+## 2026-11-18 — Round 18: H.264/HEVC and adjustable bitrate exports
+- Added selectable MP4 video codecs (H.264/AVC and H.265/HEVC) to the two export dialogs.
+- Added 28 selectable Mb/s presets, independent per-codec rate memory and a custom 0.5–100 Mb/s setting.
+- Added an approximate file-size budget to the main export overlay, with clear bit-versus-byte units.
+- Forwarded the selected codec and bitrate through delivery and native/browsed-frame export to the Windows Media Foundation sink writer.
+- HEVC uses 8-bit 4:2:0 Main profile with NV12 input, reports unsupported Windows encoder paths rather than silently using H.264.
+- Updated native serialization defaults so old callers continue producing H.264.
+
+## 2026-11-18 — Round 17 · Music Studio ↔ Video Editor
+- Linked Music Studio compositions to video soundtracks without discarding their editable MIDI/SF2 project data.
+- Added Music Studio "Send to Video Editor" and linked-audio "Edit in Music Studio" actions, with re-rendered WAV source updates.
+- Preserved audio clip positions, gain, trims, and video editing work when regenerating linked tracks.
+- Persisted browser-generated WAV assets independently of video project JSON using IndexedDB File storage.
+- Removed SoundFont 256 MB import and parser caps; large files are now limited by available memory and storage quota rather than a fixed preflight rejection.
+- Reduced duplicate large-bank storage by caching immutable browser File objects and retaining desktop SF2 file paths.
+
+## 2026-11-18 — Music Studio Round 16 continuation
+
+- Imported SoundFont card overlay replaces sample-free bundled library placeholders, with filename tooltips and relink support.
+- Web Audio SF2 mixer now includes real insert effects, auxiliary routing, master limiting, RMS meters and live automation.
+- Offline WAV export supports stereo PCM 16/24-bit at 44.1/48 kHz, with safety validation and a Save As dialog.
+- Timeline thumb dragging commits the seek on release; existing dockable layout remains one-screen.
+- New mixer/WAV and migration tests added; high-speed video export code unchanged.
+
+## 2026-11-18 — Round 15 MIDI Composition & Floating Studio
+- Fixed unused-variable TypeScript errors in the Music Studio component and SF2 reader.
+- Added draggable scrub ruler, native playhead range slider, draggable/resizable arrangement clips and editable notes with velocity control.
+- Added an 88-key scrollable piano roll, drum step sequencer and Standard MIDI File import/export.
+- Added movable, resizable, dockable Huelith Music Studio panels within one viewport, with per-project saved layout.
+- Added Round 15 pure-edit/MIDI tests, source validation and Windows verification script.
+
+
+## 2026-11-18 — Round 14 Music Studio foundation
+- Rebuilt the Music Studio UI into a fuller DAW-style workspace with a SoundFont browser, richer arrange / piano roll / mixer panels and a detailed inspector.
+- Added per-track routing, sends, ADSR, filter and insert-effect metadata to the music project schema, while preserving Round 13 compatibility through normalization.
+- Started browser-side note audition and transport preview synthesis so MIDI entry is now audible before the full SoundFont renderer lands.
+
 ## Unreleased — v0.3.0-alpha.0 (Stages D–G, 2026-11-03)
 
 - Integrated all 221 existing operations as independent video-owned copies, plus Video Color Grade, Temporal Echo and Motion Trail, with ordered clip stacks, controls, keyframes and transitions.
@@ -296,3 +423,11 @@ The first public alpha already contained the following implemented **features an
 - Added atomic MP4 export staging, frame/dimension limits, overwrite protection, and clear platform/codec errors.
 - Preserved the image editor effect library and continuous slider preview implementation unchanged.
 - Windows native build and runtime verification remain pending; this milestone is **not yet production-certified**.
+
+### Round 25 — Canvas2D timeline throughput (20 November 2026)
+- Eliminated redundant full-resolution source-frame copies for eligible gameplay footage in the Canvas2D preview.
+- Enabled the direct path when the output preview resolution differs from media metadata and when all effects are disabled, preserving the accurate compositing path for authored edits.
+- Retained a private, cleared offscreen root composition buffer across playback frames to reduce per-frame allocations while preventing incomplete-frame flicker.
+- Kept plain single-source playback on Canvas2D rather than launching WebGPU shader initialization in the background.
+- Removed a duplicate decoder lookahead call from live Canvas2D composition without altering standalone frame rendering.
+- Added real source/clip/direct-path tests, copy-only benchmark and Windows verification instructions (`VIDEO_CANVAS2D_ROUND25_CHECKPOINT.md`).

@@ -1,4 +1,6 @@
 const {test}=require('node:test');
+require('../scripts/video-canvas-runtime.cjs');
+const clipLayout=require('../src/editor/video/clip-layout.ts');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -14,6 +16,7 @@ function load(p,dependencies){
     module:ts.ModuleKind.CommonJS}}).outputText;
   const module={exports:{}};
   new Function('module','exports','require',code)(module,module.exports,name=>{
+    if(name==='./text-fonts')return {preloadVideoFonts:async()=>{}};
     if(!(name in dependencies))throw Error(`${p}: unexpected dependency ${name}`);
     return dependencies[name];
   });
@@ -49,14 +52,7 @@ function compositorAdapter(){
     '../canvas-surface':{createSurface:()=>new Canvas(1,1)},
     './timeline':timelineMock,
     './preview-render-contract':contract,
-    './clip-layout':{
-      clipCrop:()=>({x:0,y:0,width:1,height:1}),
-      fittedSize:(sw,sh,w,h,fit)=>{
-        const f=fit==='fill'?Math.max(w/sw,h/sh):Math.min(w/sw,h/sh);
-        return {width:fit==='stretch'?w:sw*f,height:fit==='stretch'?h:sh*f};
-      },
-      maskCoverage:()=>{const c=new Canvas(64,36);c.getContext('2d').fillRect(0,0,64,36);return c;},
-    },
+    './clip-layout':clipLayout,
     './clip-timing':{sourceTimeAt:(c,t)=>c.sourceIn+t,playbackRateAt:()=>1},
     './motion':{transformAt:c=>({x:c.x,y:c.y,scale:c.scale,scaleY:c.scaleY??c.scale,rotation:c.rotation,opacity:c.opacity})},
     './process-effects':{processVideoEffects:async(input,effects)=>{effectCalls+=effects.length;return input;}},
@@ -122,7 +118,7 @@ function router(nativeIssues=[]){return load('src/editor/video/hybrid-timeline-e
   './native-media':{streamNativeVideo:()=>{}},
   './preview-media-sources':{PreviewMediaSources:class{}},
   './preview-render-contract':contract,
-  './preview-frame-compositor':{renderBrowserPreviewFrame:()=>{}},
+  './preview-frame-compositor':{canvas2dDirectScene:()=>false,renderBrowserPreviewFrame:()=>{}},
 });}
 test('hybrid export selects native when complete, browser frames when native effect is missing, and refuses unsafe fallback',()=>{
   const source={...common,clips:[clip('red','bottom',0,{effects:[{enabled:true,kind:'brightness'}]})]};
@@ -158,7 +154,7 @@ test('browser-compatibility MP4 uses the Rust frame stream and closes preview de
     }},
     './preview-media-sources':{PreviewMediaSources:class{close(){closed++;}}},
     './preview-render-contract':contract,
-    './preview-frame-compositor':{renderBrowserPreviewFrame:async(_plan,time)=>{
+    './preview-frame-compositor':{canvas2dDirectScene:()=>false,renderBrowserPreviewFrame:async(_plan,time)=>{
       received.push(['frame',time]);return new Canvas(64,36);
     }},
   });

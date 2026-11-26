@@ -2,12 +2,16 @@ import {invoke} from '@tauri-apps/api/core';
 import {audioGainAt,audioPanAt,audioPositionAt,audioVoiceMixAt} from './audio-plan';
 import {isNativeMediaDesktop,type NativeAudioSource} from './native-media';
 import {AUDIO_PREVIEW_RATE,AUDIO_PREVIEW_WINDOW} from './audio-segment-cursor';
+import {TrackDynamics,type AudioBus} from './audio-dynamics';
+import {PreviewGameplayAccents,PreviewTimeStretch} from './time-stretch';
 
 export const AUDIO_RATE=AUDIO_PREVIEW_RATE;
 export const AUDIO_WINDOW=AUDIO_PREVIEW_WINDOW;
 export const AUDIO_METER_STEP=2400;
 export type AudioWindow={samples:Int16Array;levels:Record<string,number>[];buffer?:AudioBuffer};
 type VoiceWindowState={sample:number;low:[number,number];band:[number,number];envelope:[number,number]};
+type BusState={processor:TrackDynamics;end:number;processed:number};
+type BusRoute={bus:AudioBus;parent?:string;trackId?:string};
 
 function readPacket(data:ArrayBuffer):AudioWindow {
   const header=new DataView(data),size=header.getUint32(0,true);
@@ -39,9 +43,20 @@ export class PreviewAudioWindows {
   private queue:Promise<unknown>=Promise.resolve();
   private closed=false;
   private readonly voiceStates=new Map<string,VoiceWindowState>();
+  private readonly stretchers=new Map<string,PreviewTimeStretch|PreviewGameplayAccents>();
+  private readonly buses=new Map<string,BusRoute>();
+  private readonly busStates=new Map<string,BusState>();
+  private nextSample?:number;
 
   constructor(private readonly plan:readonly NativeAudioSource[],private readonly urls:Record<string,string>){
     this.native=isNativeMediaDesktop()&&plan.every(source=>!source.path.startsWith('browser:'));
+    if(!this.native)for(const source of plan){
+      const route=source.buses??[];
+      for(let i=route.length-1;i>=0;i--){
+        const bus=route[i];
+        if(!this.buses.has(bus.id))this.buses.set(bus.id,{bus,parent:route[i+1]?.id,trackId:source.trackId});
+      }
+    }
   }
 
   get(first:number):Promise<AudioWindow>{
@@ -64,6 +79,8 @@ export class PreviewAudioWindows {
     this.windows.clear();
     this.decoded.clear();
     this.voiceStates.clear();
+    this.stretchers.clear();
+    this.busStates.clear();
     void this.session?.then(id=>invoke('media_close_preview_audio',{id})).catch(()=>{});
   }
 
@@ -91,10 +108,21 @@ export class PreviewAudioWindows {
   }
 
   private async readWeb(first:number):Promise<AudioWindow>{
+    if(this.nextSample!==first){this.busStates.clear();this.stretchers.clear();}
     const mixed=new Float32Array(AUDIO_WINDOW*2);
     const levels=Array.from({length:AUDIO_WINDOW/AUDIO_METER_STEP},()=>Object.create(null) as Record<string,number>);
+    const trackSamples=new Map<string,Float32Array>();
+    const busSamples=new Map<string,Float32Array>();
+    function samplesFor(map:Map<string,Float32Array>,id:string){
+      let buffer=map.get(id);
+      if(!buffer){buffer=new Float32Array(AUDIO_WINDOW*2);map.set(id,buffer);}
+      return buffer;
+    }
+    for(const [id,state] of this.busStates)if(first<state.end+AUDIO_RATE/4)samplesFor(busSamples,id);
     const start=first/AUDIO_RATE,end=(first+AUDIO_WINDOW)/AUDIO_RATE;
     const audible=this.plan.filter(source=>source.start<end&&source.start+source.duration>start);
+    const active=new Set(audible.map(source=>source.id??`${source.assetId}:${source.start}`));
+    for(const id of this.stretchers.keys())if(!active.has(id))this.stretchers.delete(id);
     for(const source of audible){
       const url=this.urls[source.assetId??''];
       if(!url){
@@ -105,8 +133,24 @@ export class PreviewAudioWindows {
       try{buffer=await this.decode(url);}catch(error){if(source.required)throw error;else continue;}
       const begin=Math.max(0,Math.ceil(source.start*AUDIO_RATE)-first);
       const limit=Math.min(AUDIO_WINDOW,Math.ceil((source.start+source.duration)*AUDIO_RATE)-first);
+      const busId=source.buses?.[0]?.id;
+      const destination=busId?samplesFor(busSamples,busId):mixed;
+      const meter=source.trackId&&!busId?samplesFor(trackSamples,source.trackId):undefined;
+      for(const bus of source.buses??[]){
+        const state=this.busStates.get(bus.id)??{processor:new TrackDynamics(bus.dynamics,AUDIO_RATE),end:0,processed:first};
+        state.end=Math.max(state.end,first+limit);this.busStates.set(bus.id,state);
+      }
       const channel=[buffer.getChannelData(0),buffer.getChannelData(Math.min(1,buffer.numberOfChannels-1))];
       const stateKey=source.id??`${source.assetId}:${source.start}`;
+      let stretch=this.stretchers.get(stateKey);
+      if(source.maintainPitch&&!stretch){
+        stretch=source.gameplayAccents?new PreviewGameplayAccents():new PreviewTimeStretch();
+        this.stretchers.set(stateKey,stretch);
+      }
+      const zero=Math.ceil(source.start*AUDIO_RATE);
+      const sourceFirst=Math.ceil(source.sourceIn*AUDIO_RATE);
+      const sourceLast=Math.ceil(audioPositionAt(source,source.start+source.duration).sourceTime*AUDIO_RATE);
+      const position=(frame:number)=>audioPositionAt(source,(zero+frame)/AUDIO_RATE).sourceTime*AUDIO_RATE;
       const previous=this.voiceStates.get(stateKey);
       const state:VoiceWindowState=previous?.sample===first+begin?previous:
         {sample:first+begin,low:[0,0],band:[0,0],envelope:[0,0]};
@@ -118,9 +162,10 @@ export class PreviewAudioWindows {
           await new Promise<void>(resolve=>setTimeout(()=>resolve(),0));
           if(this.closed)throw new DOMException('Audio preview closed','AbortError');
         }
-        const time=(first+i)/AUDIO_RATE,{sourceTime}=audioPositionAt(source,time);
-        const cursor=sourceTime*buffer.sampleRate,index=Math.floor(cursor),blend=cursor-index;
-        const frame=channel.map(data=>(data[index]??0)*(1-blend)+(data[index+1]??0)*blend);
+        const time=(first+i)/AUDIO_RATE;
+        const cursor=stretch?0:audioPositionAt(source,time).sourceTime*buffer.sampleRate,index=Math.floor(cursor),blend=cursor-index;
+        const frame=stretch?stretch.sample(first+i-zero,sourceFirst,sourceLast,position,channel)
+          :channel.map(data=>(data[index]??0)*(1-blend)+(data[index+1]??0)*blend);
         if(source.channelMode==='left')frame[1]=frame[0];
         if(source.channelMode==='right')frame[0]=frame[1];
         if(source.channelMode==='mono')frame[0]=frame[1]=(frame[0]+frame[1])*.5;
@@ -148,13 +193,30 @@ export class PreviewAudioWindows {
         const pan=audioPanAt(source,time),gain=audioGainAt(source,time);
         if(pan<0){const angle=(pan+1)*Math.PI/2;frame[0]+=frame[1]*Math.cos(angle);frame[1]*=Math.sin(angle);}
         if(pan>0){const angle=pan*Math.PI/2;frame[1]+=frame[0]*Math.sin(angle);frame[0]*=Math.cos(angle);}
-        mixed[i*2]+=frame[0]*gain;mixed[i*2+1]+=frame[1]*gain;
-        const meter=levels[Math.floor(i/AUDIO_METER_STEP)];
-        if(source.trackId)meter[source.trackId]=Math.max(meter[source.trackId]??0,Math.abs(frame[0]*gain),Math.abs(frame[1]*gain));
+        destination[i*2]+=frame[0]*gain;destination[i*2+1]+=frame[1]*gain;
+        if(meter){meter[i*2]+=frame[0]*gain;meter[i*2+1]+=frame[1]*gain;}
       }
       state.sample=first+limit;
       this.voiceStates.set(stateKey,state);
     }
+    // Parents were registered before children. A child is summed into its
+    // parent before the parent compressor looks at the combined signal.
+    for(const [id,route] of [...this.buses].reverse()){
+      const buffer=busSamples.get(id),state=this.busStates.get(id);
+      if(!buffer||!state)continue;
+      if(first>state.processed)state.processor.advanceSilence(first-state.processed);
+      state.processor.process(buffer);state.processed=first+AUDIO_WINDOW;
+      const destination=route.parent?samplesFor(busSamples,route.parent):mixed;
+      const meter=route.trackId&&!route.parent?samplesFor(trackSamples,route.trackId):undefined;
+      for(let i=0;i<buffer.length;i++){
+        destination[i]+=buffer[i];if(meter)meter[i]+=buffer[i];
+      }
+    }
+    for(const [id,buffer] of trackSamples)for(let i=0;i<buffer.length;i++){
+      const meter=levels[Math.floor(i/(AUDIO_METER_STEP*2))];
+      meter[id]=Math.max(meter[id]??0,Math.abs(buffer[i]));
+    }
+    this.nextSample=first+AUDIO_WINDOW;
     return {samples:Int16Array.from(mixed,value=>Math.round(Math.max(-1,Math.min(1,value))*32767)),levels};
   }
 }

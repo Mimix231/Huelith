@@ -1,4 +1,4 @@
-/** Export an exact Rust-composited frame, never a WebView screenshot. */
+/** Export the full-resolution composite at the playhead. */
 import {nativePreviewPlan,renderNativeTimelinePng} from './native-frame-renderer';
 import type { VideoTimeline } from './timeline';
 
@@ -16,8 +16,29 @@ function validateFrame(request: FramePngRequest) {
     throw Error('Invalid frame time, resolution, or frame rate.');
   if (request.time < 0 || request.fps < 1 || request.width < 1 || request.height < 1)
     throw Error('Frame position, resolution, and frame rate must be positive.');
-  if (request.width > 3840 || request.height > 2160 || request.width * request.height > 8_294_400)
+  if (Math.max(request.width,request.height)>3840 || Math.min(request.width,request.height)>2160 || request.width * request.height > 8_294_400)
     throw Error('This frame is too large to export safely as a PNG.');
+}
+
+/** Render the authored scene at full project resolution for the Image Editor.
+ * The reference compositor includes effects that require compatibility export. */
+async function renderFrameCanvas(request:FramePngRequest,time:number){
+  validateFrame(request);
+  const [{createVideoRenderContract},{renderBrowserPreviewFrame},{PreviewMediaSources}]=await Promise.all([
+    import('./preview-render-contract'),import('./preview-frame-compositor'),import('./preview-media-sources'),
+  ]);
+  const contract=createVideoRenderContract(request.timeline,request.width,request.height,request.fps);
+  const readers=new PreviewMediaSources();
+  try{
+    return await renderBrowserPreviewFrame(contract,time,readers,false);
+  }finally{readers.close();}
+}
+
+export async function renderEditableFrame(request:FramePngRequest){
+  const time=Math.floor(request.time*request.fps+1e-7)/request.fps;
+  const frame=await renderFrameCanvas(request,time);
+  return {name:framePngFilename(request.projectName,time,request.fps).replace(/\.png$/,''),
+    data:frame.toDataURL('image/png'),width:frame.width,height:frame.height};
 }
 
 export function framePngFilename(name: string, time: number, fps: number) {
@@ -33,14 +54,26 @@ export function framePngFilename(name: string, time: number, fps: number) {
 export async function renderTimelinePng(request: FramePngRequest): Promise<Uint8Array> {
   validateFrame(request);
   const frameTime = Math.floor(request.time * request.fps + 1e-7) / request.fps;
-  const plan=await nativePreviewPlan(request.timeline,request.width,request.height,request.fps);
-  const bytes=await renderNativeTimelinePng(plan,frameTime);
-  if(bytes.length<8||bytes[0]!==137||bytes[1]!==80||bytes[2]!==78||bytes[3]!==71)
-    throw Error('Native PNG renderer did not produce a PNG image.');
-  return bytes;
+  try{
+    const plan=await nativePreviewPlan(request.timeline,request.width,request.height,request.fps);
+    const bytes=await renderNativeTimelinePng(plan,frameTime);
+    if(bytes.length<8||![137,80,78,71,13,10,26,10].every((value,index)=>bytes[index]===value))
+      throw Error('Native PNG renderer did not produce a PNG image.');
+    return bytes;
+  }catch(nativeError){
+    try{
+      // Some authored effects and masks require the compatibility compositor.
+      const frame=await renderFrameCanvas(request,frameTime);
+      const png=await new Promise<Blob>((resolve,reject)=>frame.toBlob(
+        blob=>blob?resolve(blob):reject(Error('Could not encode the playhead frame.')),'image/png'));
+      return new Uint8Array(await png.arrayBuffer());
+    }catch(error){
+      throw Error(`The native renderer could not capture the frame (${String(nativeError)}). The compatibility renderer also failed (${String(error)}).`);
+    }
+  }
 }
 
-/** Returns the saved pathname, 'download' on web, or null when dismissed. */
+/** Returns the saved pathname or null when dismissed. */
 export async function saveTimelineFramePng(request: FramePngRequest, nativeDesktop: boolean): Promise<string | null> {
   validateFrame(request);
   const filename = framePngFilename(request.projectName, request.time, request.fps);
@@ -53,5 +86,5 @@ export async function saveTimelineFramePng(request: FramePngRequest, nativeDeskt
     await writeFile(path, bytes); // Native save dialog owns overwrite confirmation.
     return path;
   }
-  throw Error('Video Editor PNG frame export requires the native Windows renderer. No browser renderer is installed.');
+  throw Error('Open the desktop editor to save a PNG frame.');
 }

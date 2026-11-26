@@ -1,9 +1,8 @@
 import {useRef,type PointerEvent} from 'react';
-import {clipCrop,fittedSize,footagePlacement,maskAt,maskValue,motionCovers} from '../editor/video/clip-layout';
+import {maskAt,maskOnFootage,maskValue} from '../editor/video/clip-layout';
 import {sourceTimeAt} from '../editor/video/clip-timing';
 import {transformAt} from '../editor/video/motion';
 import {putKey} from '../editor/video/parameter-keys';
-import {motionAt} from '../editor/video/smart-footage';
 import type {ClipMask,MaskParameter} from '../editor/video/studio-types';
 import type {VideoAsset,VideoClip} from '../editor/video/timeline';
 import {maskWithValue} from './VideoMaskControls';
@@ -20,16 +19,11 @@ export default function VideoMaskOverlay({clip,asset,clock,width,height,onChange
   const group=useRef<SVGGElement>(null),rotated=useRef<SVGGElement>(null),drag=useRef<Drag|undefined>(undefined);
   const authored=grade?clip.grade?.mask:clip.mask;
   if(!authored)return null;
-  const mask=maskAt(authored,clock.time),pose=transformAt(clip,clock.time),crop=clipCrop(asset,clip);
-  const sourceTime=sourceTimeAt(clip,clock.time),smart=asset&&clip.smart?.revision===(asset.revision??0)?clip.smart:undefined;
-  const fitted=fittedSize((asset?.width??width)*crop.width,(asset?.height??height)*crop.height,width,height,
-    smart?.reframe&&smart.track&&motionCovers(smart.track.points,sourceTime)?'fill':clip.fit);
-  const placement=footagePlacement(smart,sourceTime,width,height,fitted.width*pose.scale,fitted.height*pose.scaleY,crop,!!clip.flipX,!!clip.flipY);
-  const w=grade?width:fitted.width*pose.scale*placement.scale,h=grade?height:fitted.height*pose.scaleY*placement.scale;
-  const track=mask.followTrack&&smart?.track&&motionCovers(smart.track.points,sourceTime)?smart.track:undefined;
-  const tracked=track?motionAt(track.points,sourceTime):undefined;
-  const dx=track&&tracked?(tracked.x-track.points[0].x)/crop.width:0,dy=track&&tracked?(tracked.y-track.points[0].y)/crop.height:0;
-  const left=(mask.region.x+dx-.5)*w,top=(mask.region.y+dy-.5)*h,spanX=mask.region.width*w,spanY=mask.region.height*h;
+  const sourceTime=sourceTimeAt(clip,clock.time);
+  const base=maskAt(authored,clock.time),pose=transformAt(clip,clock.time,width/height);
+  const mask=grade?base:maskAt(maskOnFootage(authored,clip,asset,clock.time,sourceTime,width,height),clock.time);
+  const left=(mask.region.x-.5)*width,top=(mask.region.y-.5)*height;
+  const spanX=mask.region.width*width,spanY=mask.region.height*height;
   const cx=left+spanX/2,cy=top+spanY/2,r=Math.max(7,Math.min(width,height)*.014);
 
   function begin(event:PointerEvent<SVGElement>,mode:Mode){
@@ -38,13 +32,13 @@ export default function VideoMaskOverlay({clip,asset,clock,width,height,onChange
     if(!screen)return;
     const matrix=screen.inverse();
     event.preventDefault();event.stopPropagation();event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current={id:event.pointerId,mode,matrix,first:new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix),mask,cx,cy};
+    drag.current={id:event.pointerId,mode,matrix,first:new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix),mask:base,cx,cy};
   }
   function move(event:PointerEvent<SVGElement>){
     const active=drag.current;
     if(active?.id!==event.pointerId)return;
     const point=new DOMPoint(event.clientX,event.clientY).matrixTransform(active.matrix);
-    const x=(point.x-active.first.x)/w,y=(point.y-active.first.y)/h,region=active.mask.region;
+    const x=(point.x-active.first.x)/width,y=(point.y-active.first.y)/height,region=active.mask.region;
     const radians=(p:DOMPoint)=>Math.atan2(p.y-active.cy,p.x-active.cx);
     const values:Partial<Record<MaskParameter,number>>=active.mode==='rotate'
       ?{rotation:cap((active.mask.rotation??0)+(radians(point)-radians(active.first))*180/Math.PI,-3600,3600)}
@@ -67,8 +61,8 @@ export default function VideoMaskOverlay({clip,asset,clock,width,height,onChange
   }
   const events={onPointerMove:move,onPointerUp:(event:PointerEvent<SVGElement>)=>end(event,false),
     onPointerCancel:(event:PointerEvent<SVGElement>)=>end(event,true),onLostPointerCapture:(event:PointerEvent<SVGElement>)=>end(event,true)};
-  const transform=grade?`translate(${width/2} ${height/2})`:
-    `translate(${width*(.5+pose.x)} ${height*(.5+pose.y)}) rotate(${pose.rotation}) translate(${placement.x} ${placement.y}) scale(${clip.flipX?-1:1} ${clip.flipY?-1:1})`;
+  const transform=clip.adjustment?`translate(${width/2} ${height/2})`:
+    `translate(${width*(.5+pose.x)} ${height*(.5+pose.y)}) rotate(${pose.rotation}) scale(${pose.scale*(clip.flipX?-1:1)} ${pose.scaleY*(clip.flipY?-1:1)})`;
   return <svg className="hv-transform-overlay hv-mask-overlay" viewBox={`0 0 ${width} ${height}`} aria-label="Mask handles">
     <g ref={group} transform={transform}><g ref={rotated} transform={`rotate(${mask.rotation??0} ${cx} ${cy})`}>
       <g className="hv-mask-outline" onPointerDown={event=>begin(event,'move')} {...events}>

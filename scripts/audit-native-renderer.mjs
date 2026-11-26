@@ -6,6 +6,7 @@
 import {readFileSync,writeFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {dirname,resolve} from 'node:path';
+import {createRequire} from 'node:module';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const read=p=>readFileSync(resolve(root,p),'utf8');
 const registry=read('src-tauri/src/media/native_timeline/effect_registry.rs');
@@ -16,31 +17,34 @@ if(new Set(supported).size!==supported.length)throw Error('Duplicate Rust native
 const rust=read('src-tauri/src/media/native_timeline.rs');
 for(const id of supported){
   const branch=id==='video-filter'?/effect\.kind=="video-filter"/.test(rust)
-    :['outline','pixelate','boxblur','posterize','solarize'].includes(id)?new RegExp('effect\\.kind=="'+id+'"').test(rust)
+    :['outline','pixelate','boxblur','posterize','solarize','sig_0','vignette'].includes(id)?new RegExp('effect\\.kind=="'+id+'"').test(rust)
     :new RegExp('"'+id+'"\\s*(?:\\||=>)').test(rust);
   if(!branch)throw Error(`Native processor branch missing for ${id}`);
 }
 // Source registry includes the original 101 effects, the 120 named Creativity
 // expansions, plus the native Video & Temporal entries and legacy cutout.
-const catalog=read('src/editor/effect-catalog.ts');
-const explicit=[...catalog.matchAll(/\bkind:\s*'([^']+)'\s*,\s*label:/g)].map(m=>m[1]);
-const expansion=read('src/editor/expansion-120.ts');
-const families=[...expansion.matchAll(/\['([^']+)',\s*\[([^\]]+)\]\]/g)];
-const extra=[];
-for(const [idx,group] of families.entries()){
- const names=[...group[2].matchAll(/'([^']+)'/g)];
- for(const [i] of names.entries())extra.push(`atelier_${idx}_${i}`);
-}
-if(families.length!==8||extra.length!==120)throw Error('Incomplete Creativity expansion catalog');
-const video=read('src/editor/video/effects/catalog.ts');
-const videoKinds=[...video.split('const native:')[1].split('];')[0].matchAll(/\bkind:'([^']+)'/g)].map(m=>m[1]);
-const offered=[...new Set([...explicit,...extra,...videoKinds,'video-filter','cutout'])].sort();
+// Read the actual exported catalogs; source-text counting included a retired
+// cutout and aliases that users cannot select, and missed conditional entries.
+const require=createRequire(import.meta.url);
+const compiled=require('esbuild').buildSync({stdin:{contents:`
+  export {VIDEO_EFFECT_CATALOG as effects} from './src/editor/video/effects/catalog';
+  export {VIDEO_FILTERS as filters} from './src/editor/video/filters';
+`,resolveDir:root},bundle:true,platform:'node',format:'cjs',write:false,logLevel:'error'}).outputFiles[0].text;
+const module={exports:{}};new Function('module','exports',compiled)(module,module.exports);
+const {effects,filters}=module.exports;
+const offered=[...new Set([...effects.map(effect=>effect.kind),'video-filter'])].sort();
 const missing=offered.filter(name=>!supported.includes(name));
 const advertised=supported.filter(name=>offered.includes(name));
-const report={schema:1,backend:'Native Rust CPU compositor',gpuResident:false,
+const gpuComposition=/retained_gpu::Renderer::new/.test(rust)&&/render_worker::Worker::new/.test(rust);
+const report={schema:1,backend:gpuComposition?'Native wgpu composition, reference pixel effects and Media Foundation':'Native Rust CPU compositor',gpuResident:false,
+  gpuComposition,sourceReadback:true,encoderReadback:true,
+  visibleEffects:effects.length,visibleFilters:filters.length,
   catalogCount:offered.length,supportedCount:advertised.length,missingCount:missing.length,
   implemented:advertised,missing,
-  notes:['Registry coverage is not proof of visual parity.','Native GPU-resident rendering is not yet implemented.','Unimplemented timeline operations must not be silently skipped.']};
+  notes:['Registry coverage is not proof of visual parity.',
+    'Retained native GPU composition handles verified scene operations. Decode and encoder transfers still include CPU pixels; the complete path is not zero copy.',
+    'Other known effects use the same authoring processors through the compatibility frame stream, with bounded workers and queues.',
+    'Unknown timeline operations must not be silently skipped.']};
 const ts='/** AUTO-GENERATED. Run npm run audit:native-renderer. */\nexport const NATIVE_EFFECT_KINDS = '+JSON.stringify(supported,null,2)+' as const;\n';
 const serialized=JSON.stringify(report,null,2)+'\n';
 const paths=[['src/editor/video/native-capabilities.generated.ts',ts],['docs/native-video-effect-coverage.json',serialized]];
@@ -49,4 +53,4 @@ if(process.argv.includes('--check')){
 }else{
  for(const [p,value] of paths)writeFileSync(resolve(root,p),value);
 }
-console.log(`[native-audit] ${advertised.length}/${offered.length} registered effects have native processors; ${missing.length} are still missing.`);
+console.log(`[native-audit] ${effects.length} effects and ${filters.length} filters; ${advertised.length}/${offered.length} operations have native pixel processors, ${missing.length} use the compatibility renderer.`);

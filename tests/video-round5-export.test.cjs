@@ -1,4 +1,6 @@
 const {test}=require('node:test');
+require('../scripts/video-canvas-runtime.cjs');
+const clipLayout=require('../src/editor/video/clip-layout.ts');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -182,7 +184,7 @@ test('retained still/title processing reuses unchanged pixels without skipping a
     '../canvas-surface':{createSurface:()=>new Canvas(1,1)},
     './timeline':{opacityAt:()=>1},
     './preview-render-contract':{visibleVideoOperations:plan=>plan.timeline.clips.map(clip=>({clip,trackIndex:0}))},
-    './clip-layout':{clipCrop:()=>({x:0,y:0,width:1,height:1}),fittedSize:(_a,_b,w,h)=>({width:w,height:h})},
+    './clip-layout':clipLayout,
     './clip-timing':{sourceTimeAt:(_c,t)=>t,playbackRateAt:()=>1},
     './motion':{transformAt:()=>({x:0,y:0,scale:1,scaleY:1,rotation:0})},
     './process-effects':{processVideoEffects:async source=>{observed.effects++;return source;}},
@@ -259,6 +261,10 @@ test('delivery forwards real first-frame previews and stage text to its queue re
     './audio-catalogue':{recordingCredits:()=>''},
     './export-progress':progress,
     './working-storage':{rememberExport:()=>{}},
+    './native-media':{verifySavedMp4:async(expected,saved)=>{assert.equal(expected.frameCount,2);assert.equal(saved.report,report);}},
+    './export-ranges':{countExportFrames:()=>2},
+    './encoding-options':{isMp4VideoCodec:value=>value==='h264'||value==='hevc',
+      isMp4EncoderInput:value=>['auto','compatible','nv12'].includes(value)},
   });
   const scene={assets:[],tracks:[],clips:[]};
   const request={outputPath:'C:\\out.mp4',width:16,height:16,fps:30,bitrate:8000000,format:'mp4'};
@@ -268,4 +274,10 @@ test('delivery forwards real first-frame previews and stage text to its queue re
   assert.equal(output,report);
   assert.ok(seen.some(event=>event.preview==='data:image/jpeg;base64,preview'));
   assert.equal(seen.at(-1).fraction,1);
+  const retried=[];
+  assert.equal(await delivery.runDeliveryStep(plan,0,new AbortController().signal,
+    text=>retried.push(text),{report},()=>{throw Error('Retry must not publish the file again');}),report);
+  assert.equal(retried.length,2);
+  assert.match(retried[0],/Verifying exported video/);
+  assert.match(retried[1],/Export verified/);
 });

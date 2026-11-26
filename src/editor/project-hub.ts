@@ -2,11 +2,14 @@
 import { isDocument, type Document } from './types';
 import { isVideoTimeline, type VideoTimeline } from './video/timeline';
 import type {SequenceIdentity,VideoSequence} from './video/sequences';
+import { isMusicProject, type MusicProject } from './music/project';
+import type { LinkedMusicSource } from './music/video-handoff';
+import {validPublishingDraft, type PublishingDraft} from './video/publishing';
 
-export type HubProjectKind = 'image' | 'animation' | 'video';
+export type HubProjectKind = 'image' | 'animation' | 'video' | 'music';
 export type RecentProject = {
   id: string; kind: HubProjectKind; name: string; width: number; height: number;
-  fps?: number; openedAt: number; path?: string; thumbnail?: string; snapshot?: boolean;
+  fps?: number; bpm?: number; openedAt: number; path?: string; thumbnail?: string; snapshot?: boolean;
 };
 export type VideoProject = {
   format: 'huelith-video'; version: 1; id: string; name: string;
@@ -15,7 +18,9 @@ export type VideoProject = {
   sequence?: SequenceIdentity;
   sequences?: VideoSequence[];
   linkedVariants?:Record<string,string>;
+  musicSources?: LinkedMusicSource[];
   captionDictionary?: {find:string;replace:string}[];
+  publishing?: Record<string, PublishingDraft>;
 };
 
 const LIST_KEY = 'huelith-hub-recent-v1';
@@ -29,7 +34,9 @@ function sequenceIdentity(value: unknown): value is SequenceIdentity {
   const item = value as Partial<SequenceIdentity> | undefined;
   return !!item && typeof item.id === 'string' && item.id.length > 0 && item.id.length <= 100
     && typeof item.name === 'string' && item.name.trim().length > 0 && item.name.length <= 120
-    &&(item.safeInset===undefined||Number.isFinite(item.safeInset)&&item.safeInset>=4&&item.safeInset<=35);
+    &&(item.safeInset===undefined||Number.isFinite(item.safeInset)&&item.safeInset>=4&&item.safeInset<=35)
+    &&(item.formatOrigin===undefined||!!item.formatOrigin&&[item.formatOrigin.width,item.formatOrigin.height]
+      .every(n=>Number.isSafeInteger(n)&&n>0&&n<=16384)&&item.formatOrigin.width*item.formatOrigin.height<=64_000_000);
 }
 
 function validSequences(project: VideoProject) {
@@ -50,6 +57,23 @@ function validSequences(project: VideoProject) {
     &&Object.entries(variants).every(([id,master])=>id!==master&&ids.has(id)&&ids.has(master)&&!Object.hasOwn(variants,master));
 }
 
+function validLinkedMusicSources(project: VideoProject, value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > 64) return false;
+  const assets = new Map(project.timeline?.assets.map(asset => [asset.id, asset]) ?? []);
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') return false;
+    const link = entry as Partial<LinkedMusicSource>;
+    if (!link.assetId || assets.get(link.assetId)?.kind !== 'audio' || seen.has(link.assetId) ||
+        typeof link.renderedAt !== 'string' || link.renderedAt.length > 64 ||
+        (link.bitDepth !== 16 && link.bitDepth !== 24) ||
+        (link.sampleRate !== 44100 && link.sampleRate !== 48000) ||
+        !isMusicProject(link.project)) return false;
+    seen.add(link.assetId);
+  }
+  return true;
+}
+
 export function isVideoProject(value: unknown): value is VideoProject {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
@@ -60,6 +84,9 @@ export function isVideoProject(value: unknown): value is VideoProject {
     && (v.width as number) <= 16384 && (v.height as number) <= 16384
     && Number.isInteger(v.fps) && (v.fps as number) >= 1 && (v.fps as number) <= 120
     && (v.timeline === undefined || isVideoTimeline(v.timeline)) && validSequences(v as VideoProject)
+    && (v.musicSources === undefined || validLinkedMusicSources(v as VideoProject, v.musicSources))
+    && (v.publishing===undefined || !!v.publishing && typeof v.publishing==='object' && !Array.isArray(v.publishing)
+      && Object.entries(v.publishing).length<=32 && Object.entries(v.publishing).every(([id,draft])=>id.length<=100&&validPublishingDraft(draft)))
     && (v.captionDictionary===undefined||Array.isArray(v.captionDictionary)&&v.captionDictionary.length<=100&&v.captionDictionary.every(item=>
       item&&typeof item.find==='string'&&item.find.length>0&&item.find.length<=120&&typeof item.replace==='string'&&item.replace.length<=120));
 }
@@ -74,7 +101,7 @@ export function bindOpenedDocumentRecentId(workingId: string, recentId: string):
   openedDocumentIds.set(workingId, recentId);
   if (openedDocumentIds.size > 80) openedDocumentIds.delete(openedDocumentIds.keys().next().value!);
 }
-export function recentId(doc: Document | VideoProject, path?: string): string {
+export function recentId(doc: Document | VideoProject | MusicProject, path?: string): string {
   if (!path) return openedDocumentIds.get(doc.id) ?? `document:${doc.id}`;
   const normalized = path.replace(/\\/g, '/');
   const windowsPath = /^[a-z]:\//i.test(normalized) || path.startsWith('\\\\');
@@ -84,7 +111,7 @@ function isRecent(value: unknown): value is RecentProject {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const r = value as Partial<RecentProject>;
   return typeof r.id === 'string' && typeof r.name === 'string'
-    && (r.kind === 'image' || r.kind === 'animation' || r.kind === 'video')
+    && (r.kind === 'image' || r.kind === 'animation' || r.kind === 'video' || r.kind === 'music')
     && Number.isFinite(r.openedAt) && Number.isInteger(r.width) && Number.isInteger(r.height)
     && r.width! > 0 && r.height! > 0 && (!r.path || typeof r.path === 'string');
 }
@@ -113,7 +140,7 @@ function dbOpen(): Promise<IDBDatabase> {
     req.onerror = () => reject(req.error);
   });
 }
-async function snapshotPut(id: string, project: Document | VideoProject): Promise<boolean> {
+async function snapshotPut(id: string, project: Document | VideoProject | MusicProject): Promise<boolean> {
   if (JSON.stringify(project).length * 2 > MAX_SNAPSHOT_BYTES) return false;
   const db = await dbOpen();
   try {
@@ -125,14 +152,14 @@ async function snapshotPut(id: string, project: Document | VideoProject): Promis
     return true;
   } finally { db.close(); }
 }
-export async function readRecentSnapshot(id: string): Promise<Document | VideoProject | null> {
+export async function readRecentSnapshot(id: string): Promise<Document | VideoProject | MusicProject | null> {
   const db = await dbOpen();
   try {
     const value = await new Promise<unknown>((resolve, reject) => {
       const req = db.transaction(STORE).objectStore(STORE).get(id);
       req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error);
     });
-    return isDocument(value) || isVideoProject(value) ? value : null;
+    return isDocument(value) || isVideoProject(value) || isMusicProject(value) ? value : null;
   } finally { db.close(); }
 }
 async function snapshotDelete(id: string): Promise<void> {
@@ -154,13 +181,14 @@ export function touchRecentProject(id: string): void {
   const found = existing.find(item => item.id === id);
   if (found) writeRecent([{ ...found, openedAt: Date.now() }, ...existing.filter(item => item.id !== id)]);
 }
-export async function recordRecentProject(project: Document | VideoProject, path?: string, thumbnail?: string): Promise<void> {
+export async function recordRecentProject(project: Document | VideoProject | MusicProject, path?: string, thumbnail?: string): Promise<void> {
   const id = recentId(project, path);
-  const kind: HubProjectKind = isVideoProject(project) ? 'video' : project.animation ? 'animation' : 'image';
+  const kind: HubProjectKind = isMusicProject(project) ? 'music' : isVideoProject(project) ? 'video' : project.animation ? 'animation' : 'image';
   const previous = readRecentProjects().find(item => item.id === id);
   const entry: RecentProject = {
-    id, kind, name: project.name, width: project.width, height: project.height,
-    fps: isVideoProject(project) ? project.fps : project.animation?.fps,
+    id, kind, name: project.name, width: isMusicProject(project) ? 1 : project.width, height: isMusicProject(project) ? 1 : project.height,
+    fps: isVideoProject(project) ? project.fps : isMusicProject(project) ? undefined : project.animation?.fps,
+    bpm: isMusicProject(project) ? project.bpm : undefined,
     openedAt: Date.now(), ...(path ? { path } : {}),
     ...(thumbnail || previous?.thumbnail ? { thumbnail: thumbnail ?? previous?.thumbnail } : {}),
     snapshot: false,

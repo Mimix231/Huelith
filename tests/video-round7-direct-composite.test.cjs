@@ -1,4 +1,6 @@
 const {test}=require('node:test');
+require('../scripts/video-canvas-runtime.cjs');
+const clipLayout=require('../src/editor/video/clip-layout.ts');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -32,12 +34,7 @@ const track={id:'video',kind:'video',muted:false};
 const controls={
   './timeline':{activeClips:(scene,t)=>scene.clips.filter(c=>c.start<=t&&t<c.start+c.duration),opacityAt:c=>c.opacity??1},
   './preview-render-contract':{createVideoRenderContract:()=>({}),visibleVideoOperations:(c,t)=>c.timeline.clips.filter(x=>x.start<=t&&t<x.start+x.duration).map((clip)=>({clip,trackIndex:0}))},
-  './clip-layout':{
-    clipCrop:(_asset,c)=>c.crop??{x:0,y:0,width:1,height:1},
-    fittedSize:(sw,sh,dw,dh,fit)=>{if(fit==='stretch')return {width:dw,height:dh};
-      const scale=fit==='fill'?Math.max(dw/sw,dh/sh):Math.min(dw/sw,dh/sh);
-      return {width:sw*scale,height:sh*scale};},maskCoverage:surface,
-  },
+  './clip-layout':clipLayout,
   './clip-timing':{sourceTimeAt:(c,t)=>(c.sourceIn??0)+t,playbackRateAt:()=>1},
   './motion':{transformAt:c=>({x:c.x??0,y:c.y??0,scale:c.scale??1,scaleY:c.scaleY??c.scale??1,rotation:c.rotation??0})},
   './process-effects':{processVideoEffects:async c=>c},
@@ -65,13 +62,14 @@ function assertNearPixels(a,b,max=1){
   }
   assert.equal(errors,0,`${errors} byte mismatches; max delta ${maxDelta}`);
 }
-test('direct path requires exact, opaque native resolution; complex edits retain the reference compositor',()=>{
+test('direct path supports scaled opaque footage; complex edits retain the reference compositor',()=>{
   const can=(clip,assetArg=asset,kind='video')=>compositor.canDirectCompositeClip(clip,assetArg,kind,w,h,1);
   assert.equal(can(base),true);
   assert.equal(can(base,{...asset,kind:'image'}),true);
-  assert.equal(can(base,{...asset,width:1280}),false);
+  assert.equal(can(base,{...asset,width:1280}),true,'source dimensions need not equal half-resolution preview');
+  assert.equal(can({...base,anchorX:.2}),false,'a noncenter anchor transforms the original composition');
   assert.equal(can(base,asset,'title'),false);
-  for(const fragment of [{grade:{}},{effects:[{enabled:false,kind:'brightness'}]},{mask:{}},{smart:{}},
+  for(const fragment of [{grade:{}},{effects:[{enabled:true,kind:'brightness'}]},{mask:{}},{smart:{}},
     {chromaKey:{}},{shape:{}},{compound:{}},{adjustment:true},{x:.01},{rotation:30},
     {scale:1.01},{opacity:.5},{crop:{x:.1,y:0,width:.8,height:1}},{fadeIn:.5}]){
     assert.equal(can({...base,...fragment}),false,JSON.stringify(fragment));
@@ -79,12 +77,12 @@ test('direct path requires exact, opaque native resolution; complex edits retain
 });
 test('native-sized untouched footage produces the same pixels as the two-canvas reference path',async()=>{
   const fast=await render(base);
-  const original=await render({...base,effects:[{id:'disabled',kind:'brightness',enabled:false}]});
+  const original=await render({...base,keyframes:[{parameter:'opacity',time:0,value:1}]});
   assertNearPixels(fast,original,0);
 });
 test('transforms, crop and opacity use the accurate reference path with no changed image',async()=>{
   for(const fragment of [{scale:1.3,rotation:30},{opacity:.5},{fit:'fill',crop:{x:.1,y:.1,width:.75,height:.7}}]){
     const modified={...base,...fragment};
-    assertNearPixels(await render(modified),await render({...modified,effects:[{id:'disabled',enabled:false}]}),0);
+    assertNearPixels(await render(modified),await render({...modified,keyframes:[{parameter:'opacity',time:0,value:1}]}),0);
   }
 });

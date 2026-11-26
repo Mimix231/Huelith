@@ -10,6 +10,7 @@ function load(p,dependencies={}){
     target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJS}}).outputText;
   const result={exports:{}};
   new Function('module','exports','require',code)(result,result.exports,name=>{
+    if(name==='./text-fonts')return {preloadVideoFonts:async()=>{}};
     if(!(name in dependencies))throw Error(`Unexpected dependency ${name} for ${p}`);
     return dependencies[name];
   });
@@ -58,15 +59,15 @@ test('playback coalesces frames without abort starvation and only keeps newest q
   h.q.close();
 });
 
-test('playback drops frames older than the audio clock while preserving render throughput',async()=>{
+test('a slow effect still presents completed playback frames instead of freezing forever',async()=>{
   const h=schedulerHarness();
   h.q.request(frame('at-0',0,'playback'));
   h.q.request(frame('at-30',1,'playback'));
-  h.jobs[0].resolve('too late');await flush();
-  assert.deepEqual(h.shown,[]);
+  h.jobs[0].resolve('completed slow frame');await flush();
+  assert.deepEqual(h.shown,[['completed slow frame','at-0']]);
   assert.equal(h.jobs.length,2);
   h.jobs[1].resolve('on time');await flush();
-  assert.deepEqual(h.shown,[['on time','at-30']]);
+  assert.deepEqual(h.shown,[['completed slow frame','at-0'],['on time','at-30']]);
   h.q.close();
 });
 
@@ -123,7 +124,7 @@ test('hybrid export reports a required phase even when native stream omits progr
     }},
     './preview-media-sources':{PreviewMediaSources:class{close(){}}},
     './preview-render-contract':{createVideoRenderContract:()=>({version:1})},
-    './preview-frame-compositor':{renderBrowserPreviewFrame:async()=>({})},
+    './preview-frame-compositor':{canvas2dDirectScene:()=>false,renderBrowserPreviewFrame:async()=>({})},
   });
   await api.exportCompatibleVideoFrames({timeline:{assets:[],tracks:[],clips:[]},range:{start:0,end:1},
     settings:{width:1,height:1,fps:1},onProgress:(_n,_t,details)=>captured.push(details)});
@@ -153,7 +154,7 @@ function mediaPoolHarness(){
     './library':{resolvedAssetPath:async asset=>asset.path},
     './native-media':{isNativeMediaDesktop:()=>false},
     './native-frame-renderer':{},
-    './playback-transport':{synchronizedPlaybackRate:(actual,target,rate)=>rate*(1+Math.max(-.03,Math.min(.03,(target-actual)*.15)))},
+    './playback-transport':load('src/editor/video/playback-transport.ts'),
   });
   const instances=[];
   const pool=new api.PreviewMediaSources();
@@ -262,7 +263,7 @@ test('native source decoder is a fallback for WebView pixel failures, not an eff
       },
       closeNativeTimelinePreview:async id=>closed.push(id),
     },
-    './playback-transport':{synchronizedPlaybackRate:(_actual,_target,rate)=>rate},
+    './playback-transport':load('src/editor/video/playback-transport.ts'),
   });
   const pool=new api.PreviewMediaSources(),asset={id:'wide',path:'wide.mp4',name:'Ultrawide',
     kind:'video',duration:8,width:2560,height:1080};

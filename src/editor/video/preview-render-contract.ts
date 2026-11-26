@@ -21,11 +21,20 @@ export function createVideoRenderContract(timeline:VideoTimeline,width:number,he
   return {version:VIDEO_RENDER_CONTRACT_VERSION,timeline,width:Math.round(width),height:Math.round(height),fps,transparent,designWidth:Math.round(designWidth)};
 }
 
+/** Rebuild lane lookup only when authored track objects change, never on the
+ * per-frame transport clock. Active clips already use their own clip index. */
+const visibleTracks=new WeakMap<VideoTimeline['tracks'],Map<string,{track:VideoTimeline['tracks'][number];index:number}>>();
+function trackLookup(tracks:VideoTimeline['tracks']){
+  let order=visibleTracks.get(tracks);
+  if(!order){order=new Map(tracks.map((track,index)=>[track.id,{track,index}]));visibleTracks.set(tracks,order);}
+  return order;
+}
+
 /** Order is painter's order: bottom tracks first, top tracks last.
  * Muted and audio tracks are not part of the picture. */
 export function visibleVideoOperations(plan:VideoRenderContract,time:number):VisibleVideoOperation[]{
   if(plan.version!==VIDEO_RENDER_CONTRACT_VERSION)throw Error('Unknown video render contract version.');
-  const order=new Map(plan.timeline.tracks.map((track,index)=>[track.id,{track,index}]));
+  const order=trackLookup(plan.timeline.tracks);
   return activeClips(plan.timeline,time).filter(clip=>{
     const entry=order.get(clip.trackId);
     return !!entry&&!entry.track.muted&&entry.track.kind!=='audio';

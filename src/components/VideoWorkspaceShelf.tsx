@@ -110,8 +110,9 @@ export default function VideoWorkspaceShelf(props:Props){
         {!props.jobs.length&&<p>Proxy, caption, and export jobs appear here as they run.</p>}
         {[...props.jobs].reverse().map(job=><div className="hv-shelf-job" key={job.id}>
           <div className="hv-shelf-row"><span><strong>{job.name}</strong><small>{job.message}</small></span>
-            {(job.status==='queued'||job.status==='running')&&<button onClick={()=>props.onCancel(job.id)}>Cancel</button>}
+            {(job.status==='queued'||job.status==='running'&&!job.savedPath)&&<button onClick={()=>props.onCancel(job.id)}>Cancel</button>}
             {(job.status==='failed'||job.status==='cancelled')&&<button onClick={()=>props.onRetry(job.id)}>Retry</button>}
+            {job.status==='needs-verification'&&<button onClick={()=>props.onRetry(job.id)}>Retry verification</button>}
           </div>
           {job.status==='running'&&<LinearProgress variant={job.fraction===undefined?'indeterminate':'determinate'} value={(job.fraction??0)*100}/>}
         </div>)}

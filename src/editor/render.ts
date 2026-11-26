@@ -3,8 +3,11 @@ import { shapeBounds } from './geometry';
 import { shapePath } from './parametric-shapes';
 import { drawGradientShape } from './gradient';
 import { transformText } from './typography';
+import { fontCssFamily, fontEmojiCssFamily } from './fonts';
+import { hasEmoji } from './emoji';
 import { renderWithEffects, processEffects } from './fx';
 import { renderCreative, renderMotionEcho, paintCreativeLayer } from './creative-render';
+import {drawMattedCutout} from './cutout-matting';
 
 interface CachedImage {
   image: HTMLImageElement;
@@ -150,7 +153,8 @@ export function drawShape(ctx: CanvasRenderingContext2D, shape: VectorShape, dx 
     case 'text': {
       const family = shape.fontFamily ?? 'Arial, sans-serif';
       const size = shape.fontSize ?? 48;
-      ctx.font = `${shape.fontStyle ?? 'normal'} ${shape.fontVariant ?? 'normal'} ${shape.fontWeight ?? '400'} ${size}px ${family}`;
+      const fontStack=hasEmoji(shape.text ?? '')?fontEmojiCssFamily(family):fontCssFamily(family);
+      ctx.font = `${shape.fontStyle ?? 'normal'} ${shape.fontVariant ?? 'normal'} ${shape.fontWeight ?? '400'} ${size}px ${fontStack}`;
       ctx.textAlign = shape.textAlign ?? 'left';
       ctx.textBaseline = 'top';
       const lineHeight = size * (shape.lineHeight ?? 1.25);
@@ -220,20 +224,15 @@ export function drawShape(ctx: CanvasRenderingContext2D, shape: VectorShape, dx 
 
 // Cache the already-matted raster so animation and long effect stacks do not
 // allocate a full native-size canvas on every frame or slider update.
-const mattedCache: Array<{ source: HTMLImageElement; mask: HTMLImageElement; result: HTMLCanvasElement }> = [];
-function maskedRaster(image: HTMLImageElement, mask: HTMLImageElement): HTMLCanvasElement {
-  const found = mattedCache.find(entry => entry.source === image && entry.mask === mask);
+const mattedCache: Array<{ source: HTMLImageElement; mask: HTMLImageElement; removeSpill:boolean; result: HTMLCanvasElement }> = [];
+function maskedRaster(image: HTMLImageElement, mask: HTMLImageElement, removeSpill=false): HTMLCanvasElement {
+  const found = mattedCache.find(entry => entry.source === image && entry.mask === mask && entry.removeSpill===removeSpill);
   if (found) return found.result;
   const output = document.createElement('canvas');
   output.width = image.naturalWidth; output.height = image.naturalHeight;
   const ctx = output.getContext('2d');
-  if (ctx) {
-    ctx.drawImage(image, 0, 0);
-    ctx.globalCompositeOperation = 'destination-in';
-    ctx.drawImage(mask, 0, 0, output.width, output.height);
-    ctx.globalCompositeOperation = 'source-over';
-  }
-  mattedCache.push({source:image, mask, result:output});
+  if(ctx)drawMattedCutout(ctx,image,mask,output.width,output.height,removeSpill);
+  mattedCache.push({source:image,mask,removeSpill,result:output});
   while (mattedCache.length > 5) mattedCache.shift();
   return output;
 }
@@ -245,7 +244,7 @@ function paintLayer(ctx: CanvasRenderingContext2D, layer: Layer, onReady?: () =>
     const maskImage = activeMask ? loadImage(activeMask.data, onReady) : null;
     // Never momentarily show an unmasked subject while its mask decodes.
     if (image && (!activeMask || maskImage)) {
-      const visibleImage = maskImage ? maskedRaster(image, maskImage) : image;
+      const visibleImage = maskImage ? maskedRaster(image, maskImage, activeMask?.editable?.removeSpill) : image;
       const width = (layer.imageWidth ?? image.naturalWidth) * (layer.scaleX ?? 1);
       const height = (layer.imageHeight ?? image.naturalHeight) * (layer.scaleY ?? 1);
       if (layer.rotation) {

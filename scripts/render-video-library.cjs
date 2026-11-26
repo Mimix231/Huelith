@@ -3,6 +3,7 @@ const {createCanvas,loadImage}=require('./video-canvas-runtime.cjs');
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const root=path.resolve(__dirname,'../public/video-library');
+const verify=process.argv.includes('--verify'),different=[];
 const {VIDEO_EFFECT_CATALOG,VIDEO_TEMPORAL_KINDS,VIDEO_TIME_VARYING_KINDS,createFilterEffect}=require('../src/editor/video/effects/catalog.ts');
 const {createLibraryVideoEffect,VIDEO_PREVIEW_ALPHA_KINDS,VIDEO_PREVIEW_BRIGHT_KINDS,VIDEO_EFFECT_DESIGN_WIDTH}=require('../src/editor/video/effect-previews.ts');
 const {VIDEO_FILTERS}=require('../src/editor/video/filters/index.ts');
@@ -30,6 +31,7 @@ function difference(a,b){
 function writeAsset(file,bytes){
   const target=path.join(root,file);
   if(fs.existsSync(target)&&fs.readFileSync(target).equals(bytes))return;
+  if(verify){different.push(file);return;}
   fs.mkdirSync(path.dirname(target),{recursive:true});
   fs.writeFileSync(target,bytes);
 }
@@ -105,7 +107,8 @@ async function main(){
     const output=await processVideoEffects(source,[effect],context(time,width,height));
     const clip=await processVideoEffects(temporal?movingFrame:opaque,[effect],context(time));
     const motion=animated?await saveMotion('effects',effect.kind,progress=>{
-      const t=.34+progress,movingInput=temporal?moving(t,motionWidth,motionHeight):make(base,0,motionWidth,motionHeight);
+      const t=.34+progress,movingInput=temporal?moving(t,motionWidth,motionHeight):
+        make(usesCutout?cutout:base,0,motionWidth,motionHeight,usesBright?1.9:1);
       return processVideoEffects(movingInput,[effect],context(t,motionWidth,motionHeight));
     }):undefined;
     save('effects',effect.kind,output,{amount:effect.amount,color:effect.color,parameters:effect.parameters,
@@ -137,7 +140,9 @@ async function main(){
   for(const preset of MOTION_PRESETS){
     const motion={...clip,keyframes:motionKeys(clip,preset.id)};
     const time=preset.group==='In'?.2:preset.group==='Out'?1.8:.55;
-    save('motion',preset.id,poseFrame(motion,time));
+    const window=preset.group==='Out'?clip.duration-1:0;
+    const animation=await saveMotion('motion',preset.id,progress=>poseFrame(motion,window+progress,motionWidth,motionHeight));
+    save('motion',preset.id,poseFrame(motion,time),animation);
   }
   for(const preset of CLIP_ANIMATIONS){
     const span=makeAnimationSpan(preset.id,1,clip.duration);
@@ -171,6 +176,8 @@ async function main(){
     generator:'Huelith production Canvas2D processors',artwork:'Night Run',width:w,height:h,
     auditFixtures:['bright','dark','moving','cutout'],entries},null,2)+'\n'));
   console.log(`Rendered ${entries.length} cards, including ${VIDEO_EFFECT_CATALOG.length} effects, ${VIDEO_FILTERS.length} filters and ${AUTHORED_TRANSITIONS.length} selectable transitions.`);
+  if(verify&&different.length){console.error(`${different.length} shipped files differ from the generated output.`,different.slice(0,30));process.exitCode=1;}
+  else if(verify)console.log('All generated thumbnails, animated previews and the manifest match the shipped bytes.');
   console.log(`Rendered ${entries.filter(entry=>entry.motionFile).length} animated demos and audited ${entries.filter(entry=>entry.audit).length} looks on four fixtures.`);
   console.table(entries.filter(entry=>entry.kind==='effects').sort((a,b)=>a.opaquePreview.rgb-b.opaquePreview.rgb).slice(0,20)
     .map(entry=>({id:entry.id,card:entry.change.rgb,opaque:entry.opaquePreview.rgb})));

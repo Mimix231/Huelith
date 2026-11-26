@@ -14,7 +14,7 @@ use windows::{core::{GUID, Interface, PCWSTR}, Win32::{
     Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE,
         Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device,
-            ID3D11DeviceContext, ID3D11Texture2D, D3D11_TEXTURE2D_DESC},
+            ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC},
         Dxgi::Common::DXGI_FORMAT_NV12},
     Media::MediaFoundation::{IMFSourceReader, IMFDXGIDeviceManager, IMFDXGIBuffer,
         IMFSample, MFCreateDXGIDeviceManager, MFCreateAttributes,
@@ -35,14 +35,15 @@ const CACHE_BUDGET_PER_TRACK:usize = 16 * 1024 * 1024;
 const MAX_READ_AHEAD:usize = 900;
 const TICKS_PER_SECOND:f64 = 10_000_000.0;
 
-struct D3dDecodeDevice {
+#[derive(Clone)]
+pub(super) struct D3dDecodeDevice {
     // The reader manager keeps this device alive while any source is open.
-    _device: ID3D11Device,
-    _context: ID3D11DeviceContext,
-    manager: IMFDXGIDeviceManager,
+    pub(super) device: ID3D11Device,
+    pub(super) context: ID3D11DeviceContext,
+    pub(super) manager: IMFDXGIDeviceManager,
 }
 impl D3dDecodeDevice {
-    fn create()->Result<Self,String>{
+    pub(super) fn create()->Result<Self,String>{
         let mut device=None;
         let mut context=None;
         unsafe {
@@ -53,6 +54,10 @@ impl D3dDecodeDevice {
         }
         let device=device.ok_or("D3D11 returned no video device")?;
         let context=context.ok_or("D3D11 returned no immediate context")?;
+        // Media Foundation calls this context from its decoder/processor
+        // threads. An unprotected immediate context can deadlock ReadSample.
+        let multithread=context.cast::<ID3D11Multithread>().map_err(|e|e.to_string())?;
+        unsafe{let _=multithread.SetMultithreadProtected(true);}
         let mut token=0;
         let mut manager=None;
         unsafe {
@@ -62,7 +67,31 @@ impl D3dDecodeDevice {
         let manager=manager.ok_or("Media Foundation returned no DXGI manager")?;
         unsafe{manager.ResetDevice(&device,token)}
             .map_err(|e|format!("Cannot attach GPU device to video decoder: {e}"))?;
-        Ok(Self{_device:device,_context:context,manager})
+        Ok(Self{device,context,manager})
+    }
+}
+
+/// The production CPU-effect bridge still needs RGBA pixels, but decoding and
+/// YUV conversion must not use MF's thumbnail-only software video processor.
+/// Keep this device beside the reader until every COM sample is released.
+pub(super) fn rgb_reader(path:&Path)->Result<(IMFSourceReader,D3dDecodeDevice),String>{
+    let device=D3dDecodeDevice::create()?;
+    let reader=rgb_reader_on(path,&device)?;
+    Ok((reader,device))
+}
+
+pub(super) fn rgb_reader_on(path:&Path,device:&D3dDecodeDevice)->Result<IMFSourceReader,String>{
+    use windows::Win32::Media::MediaFoundation::MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING;
+    let mut attrs=None;
+    unsafe{
+        MFCreateAttributes(&mut attrs,4).map_err(|e|e.to_string())?;
+        let attrs=attrs.ok_or("Cannot allocate accelerated source attributes")?;
+        attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER,&device.manager).map_err(|e|e.to_string())?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,1).map_err(|e|e.to_string())?;
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,1).map_err(|e|e.to_string())?;
+        let url=media_url(path);
+        let reader=MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()),&attrs).map_err(|e|e.to_string())?;
+        Ok(reader)
     }
 }
 
@@ -176,7 +205,19 @@ impl GpuReader {
                 return Err("Video ends before the requested GPU frame".into());
             }
             if flags&(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)!=0 {
-                return Err("GPU video format changed during decoding; reopen the source".into());
+                let format=unsafe{self.source.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)}
+                    .map_err(|error|error.to_string())?;
+                let subtype=unsafe{format.GetGUID(&MF_MT_SUBTYPE)}.map_err(|error|error.to_string())?;
+                let dimensions=unsafe{format.GetUINT64(&MF_MT_FRAME_SIZE)}.map_err(|error|error.to_string())?;
+                let width=(dimensions>>32) as u32;
+                let height=dimensions as u32;
+                if subtype!=MFVideoFormat_NV12 || width==0 || height==0 || width>3840 || height>2160 {
+                    return Err("GPU video format changed to an unsupported format".into());
+                }
+                self.width=width;
+                self.height=height;
+                self.frame_duration=nominal_duration(&self.source);
+                self.cache.clear();
             }
             let Some(sample)=sample else{continue};
             let duration=unsafe{sample.GetSampleDuration()}.unwrap_or(self.frame_duration).max(1);
@@ -219,17 +260,17 @@ fn worker()->&'static Mutex<mpsc::Sender<Command>>{
     GPU_WORKER.get_or_init(||{
         let (tx,rx)=mpsc::channel();
         std::thread::Builder::new().name("Huelith GPU decode".into()).spawn(move||{
-            let initialized=(||->Result<(MfRuntime,D3dDecodeDevice),String>{
+            let initialized=(||->Result<(D3dDecodeDevice,MfRuntime),String>{
                 let mf=MfRuntime::new()?;
                 let device=D3dDecodeDevice::create()?;
-                Ok((mf,device))
+                Ok((device,mf))
             })();
             let mut readers:HashMap<String,GpuReader>=HashMap::new();
             while let Ok(command)=rx.recv(){
                 match command {
                     Command::Open(inputs,answer)=>{
                         let result=(||{
-                            let (_,device)=initialized.as_ref().map_err(String::clone)?;
+                            let (device,_)=initialized.as_ref().map_err(String::clone)?;
                             readers.clear();
                             for input in inputs {
                                 readers.insert(input.id,GpuReader::open(&input.path,device)?);

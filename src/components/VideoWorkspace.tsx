@@ -6,11 +6,11 @@ import {
   LockOpenOutlined, MovieOutlined, Pause, PlayArrow, SkipPrevious, TextFields,
   VolumeOff, VolumeUp, VisibilityOutlined, VisibilityOffOutlined, ZoomIn, SkipNext, FastRewind, FastForward,
   MonitorOutlined, PanToolOutlined, NearMeOutlined, Loop, Tune,
-  DiamondOutlined,MicNone,Link,LinkOff,BookmarkAddOutlined,FirstPage,LastPage,FitScreen,} from '@mui/icons-material';
+  DiamondOutlined,MicNone,Link,LinkOff,BookmarkAddOutlined,FirstPage,LastPage,FitScreen,CenterFocusStrong,AspectRatio,} from '@mui/icons-material';
 import type { VideoProject } from '../editor/project-hub';
 import {
   activeClips, addTitle, defaultTimeline, durationOf, makeAsset, moveClip, newTrack,
-  MAX_TIMELINE, splitClip, VIDEO_LABEL_COLORS,
+  MAX_TIMELINE, MAX_VIDEO_TRACKS, splitClip, VIDEO_LABEL_COLORS,
   type TimelineMarker, type VideoAsset, type VideoClip, type VideoRange, type VideoTimeline, type VideoTrack,
 } from '../editor/video/timeline';
 import { classifyMedia, mediaMetadata, mediaUrl, registerBrowserFile, clearMediaUrls, forgetMediaUrl } from '../editor/video/media-assets';
@@ -20,14 +20,18 @@ import VideoAudioPreview from './VideoAudioPreview';
 import { VideoPlaybackTransport } from '../editor/video/playback-transport';
 import { timelineAudioSources } from '../editor/video/audio-plan';
 import VideoEffectInspector from './VideoEffectInspector';
-import VideoEditorExportOverlay from './VideoEditorExportOverlay';
+import VideoEditorExportOverlay,{type ExternalDelivery} from './VideoEditorExportOverlay';
+import VideoExportDialog from './VideoExportDialog';
+import VideoPublishingDialog from './VideoPublishingDialog';
+import {recordingCredits} from '../editor/video/audio-catalogue';
 import {motion,useReducedMotion} from 'motion/react';
 import type {VideoExportSettings} from '../editor/video/delivery';
 import {planDelivery} from '../editor/video/delivery';
+import {selectionExportRange} from '../editor/video/export-ranges';
 import type {VideoEffect} from '../editor/video/effects/types';
 import VideoLibraryPane,{VideoTransitionGlyph} from './VideoLibraryPane';
 import { useVideoLibraryDrag } from './useVideoLibraryDrag';
-import { applyLibraryClipCard, librarySampleTime, placeLibraryMedia, resolveLibraryDrop, type TimelineDrop, type VideoLibraryCard } from '../editor/video/library-drop';
+import { applyLibraryClipCard, libraryCatalogKey, librarySampleTime, placeLibraryMedia, resolveLibraryDrop, type TimelineDrop, type VideoLibraryCard } from '../editor/video/library-drop';
 import VideoTransformOverlay from './VideoTransformOverlay';
 import VideoTransformControls from './VideoTransformControls';
 import VideoFocusTextEditor from './VideoFocusTextEditor';
@@ -42,10 +46,12 @@ import {type KeyClock} from './VideoKeyedValue';
 import VideoAdvancedClipControls from './VideoAdvancedClipControls';
 import VideoSequenceBar from './VideoSequenceBar';
 import VideoFootageTools from './VideoFootageTools';
-import {addSequence,MAIN_SEQUENCE,makeCompound,replaceScene,sceneAt,sceneUsesAsset,switchSequence,syncVariantCuts} from '../editor/video/sequences';
-import {pitchTiming,playbackRateAt,sourceBounds} from '../editor/video/clip-timing';
+import {addLinkedVariant,addSequence,MAIN_SEQUENCE,makeCompound,replaceScene,sceneAt,sceneUsesAsset,switchSequence,syncVariantCuts} from '../editor/video/sequences';
+import {playbackRateAt,retimeClipCurve,sourceBounds} from '../editor/video/clip-timing';
 import {analyzeAudio,sourceBeatToTimeline} from '../editor/video/audio-analysis';
 import VideoClipWaveform from './VideoClipWaveform';
+import VideoAudioCrossfadeHandle from './VideoAudioCrossfadeHandle';
+import {audioCuts,editAudioCrossfade} from '../editor/video/audio-crossfade';
 import VideoStudioHints from './VideoStudioHints';
 import VideoAudioControls from './VideoAudioControls';
 import VideoGradePanel from './VideoGradePanel';
@@ -59,17 +65,24 @@ import {createLibraryVideoEffect} from '../editor/video/effect-previews';
 import type {VideoGrade} from '../editor/video/color-tools';
 import {applyVideoComposition} from '../editor/video/compositions';
 import {applyLayout,presetClipPatch,type UserVideoPreset} from '../editor/video/user-presets';
-import {deleteClips, editableClips, linkClips, linkedSelection, moveSelectedClips, pasteClips, rippleTrim,splitLinkedClips,trimLinkedClips,type ClipClipboard} from '../editor/video/timeline-edits';
+import {deleteClips, editableClips, groupVideoClips, linkClips, linkedSelection, moveSelectedClips, pasteClips, rippleTrim,splitLinkedClips,trimLinkedBoundary,trimLinkedClips,type ClipClipboard} from '../editor/video/timeline-edits';
+import {deleteVideoTrack,duplicateVideoTrack,moveVideoTrack,updateVideoTrack} from '../editor/video/track-editing';
+import VideoTrackAudioControls from './VideoTrackAudioControls';
+import VideoTranscriptEditor from './VideoTranscriptEditor';
+import VideoAspectReview from './VideoAspectReview';
+import type {ReviewAspect} from '../editor/video/aspect-review';
+import {rippleTranscriptCuts} from '../editor/video/transcript-edits';
 import {assembleSelects,placeSourceEdit} from '../editor/video/precision-edit';
 import {assembleHighlights} from '../editor/video/editorial-review';
 import VideoEditorialTools from './VideoEditorialTools';
 import {readOtio,writeOtio} from '../editor/video/otio';
 import {VIDEO_SHAPES} from '../editor/video/graphics';
-import {beatPulsePoints,pinOverlay} from '../editor/video/animation-tools';
+import {bakeTrackedMask,beatPulsePoints,pinOverlay,retimeOnBeats} from '../editor/video/animation-tools';
 import {VIDEO_EFFECT_LOOKUP} from '../editor/video/effects/catalog';
 import {buildMulticam,correlateAngles,cutMulticam,syncSourceRange} from '../editor/video/multicam';
 import {DEFAULT_STUDIO_LAYOUT,readStudioPreferences,saveStudioPreferences,VIDEO_COMMANDS,type StudioCommand,type StudioPreferences} from '../editor/video/workspace-preferences';
 import VideoWorkspacePreferences from './VideoWorkspacePreferences';
+import VideoAmbientLight from './VideoAmbientLight';
 import {useDetachedMonitor} from './VideoMonitorWindow';
 import {TRACK_HEADER_WIDTH,maxTimelineZoom,useTimelineNavigation,visibleRulerTicks,zoomTimeline} from './useTimelineNavigation';
 import {playheadStops,type PlayheadStop} from '../editor/video/playhead-stops';
@@ -82,6 +95,9 @@ import {useVideoFileDrop,type FileDropTarget} from './useVideoFileDrop';
 import {AuditionSoundtrack,PasteClipSettings,ReplaceFootage,StartFromFootage} from './VideoEditDialogs';
 import VideoWorkspaceShelf,{type ShelfTab} from './VideoWorkspaceShelf';
 import VideoMonitorActions from './VideoMonitorActions';
+import {changeCanvasFormat,type CanvasSize} from '../editor/video/canvas-formats';
+import {frameFootageForCanvas} from '../editor/video/clip-layout';
+import StudioSelect from './StudioSelect';
 import VideoVoiceover,{type VoiceTake} from './VideoVoiceover';
 import VideoClipFilmstrip from './VideoClipFilmstrip';
 import VideoAudioHandles from './VideoAudioHandles';
@@ -89,6 +105,7 @@ import VideoTimelineOverview from './VideoTimelineOverview';
 import VideoSourceAnalysis from './VideoSourceAnalysis';
 import {createVideoMeterBus} from './VideoLevelMeter';
 import {reviewExport} from '../editor/video/export-review';
+import {collectVideoFontFaces,preloadVideoFonts} from '../editor/video/text-fonts';
 import {noteCatalogUse} from '../editor/video/catalog-preferences';
 import './VideoWorkspace.css';
 import './VideoLibraryPane.css';
@@ -97,10 +114,11 @@ import './VideoStudioDesign.css';
 import './VideoElegance.css';
 import './VideoRound7Workspace.css';
 import {frameTime,magneticFrame} from '../editor/video/timeline-grid';
-import {saveTimelineFramePng} from '../editor/video/frame-png';
+import {renderEditableFrame,saveTimelineFramePng} from '../editor/video/frame-png';
 import {authoredTransitions,type TransitionDrop} from '../editor/video/transition-placement';
 
-type Props = { project: VideoProject;onChange: (next:VideoProject)=>void;onOpenCopy?:(next:VideoProject)=>void;
+type Props = { project: VideoProject;active?:boolean;onChange: (next:VideoProject)=>void;onOpenCopy?:(next:VideoProject)=>void;onEditLinkedMusic?:(assetId:string)=>void;
+  onEditFrame?:(frame:{name:string;data:string;width:number;height:number})=>void;
   onHistoryChange?:(available:{undo:boolean;redo:boolean})=>void };
 type MediaPath={path:string;bin?:string};
 type ContextTarget={x:number;y:number;time:number;clip?:VideoClip;track:VideoTrack};
@@ -141,7 +159,7 @@ function requiredSourceDuration(project:VideoProject, assetId:string) {
 
 type Drag = { id:string;edge:'left'|'right'|'move'; initialX:number; start:number; length:number;guide?:number;
   trackId:string; targetTrackId:string; delta:number; pointerId:number; ids:string[]; scrollLeft:number };
-export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryChange}:Props){
+export default function VideoWorkspace({project,active=true,onChange,onOpenCopy,onHistoryChange,onEditLinkedMusic,onEditFrame}:Props){
   const prefersReducedMotion=useReducedMotion();
   const fallbackTimeline=useRef<VideoTimeline>(defaultTimeline());
   // Reuse preview decoders for the grading before/after inspector.
@@ -154,17 +172,29 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   const audioPlan=useMemo(()=>timelineAudioSources(timeline),[timeline]);
   const [previewQuality,setPreviewQuality]=useState(0);
   const [monitorMuted,setMonitorMuted]=useState(false),[monitorTools,setMonitorTools]=useState(false);
+  const [performanceOpen,setPerformanceOpen]=useState(false),[performanceInfo,setPerformanceInfo]=useState('');
+  const lastPerformance=useRef('');
+  const showPerformance=useCallback((details:string)=>{
+    lastPerformance.current=details;if(performanceOpen)setPerformanceInfo(details);
+  },[performanceOpen]);
   const [timelineTools,setTimelineTools]=useState(false),[panTimeline,setPanTimeline]=useState(false);
   const monitorStage=useRef<HTMLElement>(null);
   const workspaceElement=useRef<HTMLDivElement>(null);
   const panning=useRef<{id:number;x:number;y:number;left:number;top:number}|undefined>(undefined);
   const [cacheRequest,setCacheRequest]=useState(0);
+  const [cacheStatus,setCacheStatus]=useState({active:false,completed:0,total:0,bytes:0});
   const [sliderScrubbing,setSliderScrubbing]=useState(false);
   const [gradeBypass,setGradeBypass]=useState<string>();
   const [trackGuide,setTrackGuide]=useState<string>();
   const [selection, setSelection] = useState<string[]>([]);
   const selected = selection.at(-1);
   const selectedIds = useMemo(() => new Set(selection), [selection]);
+  const selectionSummary=useMemo(()=>{
+    if(!selection.length)return '';
+    const related=new Set(linkedSelection(timeline,selection));
+    const tracks=new Set(timeline.clips.filter(clip=>related.has(clip.id)).map(clip=>clip.trackId));
+    return `${related.size} ${related.size===1?'clip':'clips'} · ${tracks.size} ${tracks.size===1?'track':'tracks'}${related.size>selection.length?' · linked':''}`;
+  },[selection,timeline]);
   const clipboard = useRef<ClipClipboard | null>(null);
   const [canPaste, setCanPaste] = useState(false);
   const [followHead,setFollowHead]=useState(true);
@@ -203,10 +233,15 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   const [error,setError]=useState('');
   const [notice,setNotice]=useState('');
   const [exportOpen,setExportOpen]=useState(false);
+  const [advancedDelivery,setAdvancedDelivery]=useState(false);
+  const [publishingOpen,setPublishingOpen]=useState(false);
+  const [delivery,setDelivery]=useState<ExternalDelivery>();
   const [frameSaving,setFrameSaving]=useState(false);
   const [sourceAnalysis,setSourceAnalysis]=useState<'scene'|'loudness'>();
   const [meters]=useState(createVideoMeterBus);
   const [editorialOpen,setEditorialOpen]=useState(false);
+  const [aspectReview,setAspectReview]=useState<number>();
+  const [transcript,setTranscript]=useState<{timeline:VideoTimeline;scene:string;trackId?:string;range?:TimeSpan}>();
   const [proxies,setProxies]=useState<Record<string,{input:string;revision:number;path:string}>>({});
   const proxyOff=useRef(new Set<string>());
   const [proxyRefresh,refreshProxies]=useState(0);
@@ -221,6 +256,9 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   const [starter,setStarter]=useState(false),[replaceId,setReplaceId]=useState<string>();
   const [attributeSource,setAttributeSource]=useState<VideoClip>(),[attributesOpen,setAttributesOpen]=useState(false);
   const [contextMenu,setContextMenu]=useState<ContextTarget>();
+  const [trackMenu,setTrackMenu]=useState<HTMLButtonElement|null>(null);
+  const [audioTrackId,setAudioTrackId]=useState<string>();
+  const audioTrack=timeline.tracks.find(track=>track.id===audioTrackId);
   const [folderTarget,setFolderTarget]=useState<VideoTrack>(),[folderName,setFolderName]=useState('');
   const [collapsed,setCollapsed]=useState<string[]>([]);
   const [rangeMode,setRangeMode]=useState<'box'|'range'>(),[range,setRange]=useState<TimeSpan>();
@@ -228,6 +266,12 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   const marqueeElement=useRef<HTMLDivElement>(null);
   const [loop,setLoop]=useState<TimeSpan>(),looping=useRef(loop);looping.current=loop;
   const timelineSpan=range??loop,markedRange=!!range&&!rangeMode;
+  const playOnceEnd=useRef<number|undefined>(undefined);
+  const selectedExport=useMemo(()=>selectionExportRange(timeline,selection,project.fps),[timeline,selection,project.fps]);
+  const deliveryRanges=useMemo(()=>[
+    ...(markedRange&&range&&range.end>range.start?[{id:'marked-in-out',name:'Marked In/Out',...range}]:[]),
+    ...(selectedExport?[selectedExport]:[]),...(timeline.ranges??[]),
+  ],[markedRange,range,selectedExport,timeline.ranges]);
   const [skim,setSkim]=useState<number>(),[filmstrip,setFilmstrip]=useState(true);
   const [original,setOriginal]=useState(false),[compare,setCompare]=useState(false),[divider,setDivider]=useState(50);
   const [titleEdit,setTitleEdit]=useState<{id:string;text:string}>(),[guide,setGuide]=useState(false);
@@ -295,6 +339,11 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   const sceneKey = JSON.stringify([project.id, project.sequence?.id, compoundPath]);
   const libraryDrag = useVideoLibraryDrag({
     scroll: navigation.scroll, timeAt: navigation.timeAt, pixelsPerSecond: zoom, sceneKey,
+    organize:(id,bin)=>{
+      const current=latestModel.current.timeline;
+      commit({...current,assets:current.assets.map(asset=>asset.id===id?{...asset,bin:bin||undefined}:asset)});
+      setNotice(bin?`Media moved to ${bin}.`:'Media moved out of the bin.');
+    },
     resolve: (card, hit) => card.kind === 'asset' && offline[card.id] ? undefined : resolveLibraryDrop(latestModel.current.timeline,card,hit,project.fps),
     drop: dropLibraryCard,
   });
@@ -315,6 +364,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   const auditionResult=useMemo(()=>activeAudition
     ?applyLibraryClipCard(gradeDisplay,activeAudition.card,activeAudition.clipId,undefined,project.fps):undefined,[activeAudition,gradeDisplay,project.fps]);
   const transitionSpans=useMemo(()=>authoredTransitions(timeline,project.fps),[timeline,project.fps]);
+  const audioCutSpans=useMemo(()=>audioCuts(timeline,new Map(timeline.assets.map(asset=>[asset.id,asset]))),[timeline]);
   const selectedTransition=selected?transitionSpans.find(span=>span.from?.id===selected||span.to?.id===selected):undefined;
   const transitionGuide=libraryDrag.hover?.target?.transition?.at??selectedTransition?.to?.start??selectedTransition?.end;
   const proxyIds=useMemo(()=>new Set(timeline.assets.filter(asset=>proxies[asset.id]?.input===asset.path
@@ -363,6 +413,24 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     }
     return lanes;
   }, [timeline.clips]);
+  const [visibleTrackBodies,setVisibleTrackBodies]=useState<ReadonlySet<string>>();
+  useEffect(()=>{
+    const viewport=navigation.scroll.current;
+    if(!viewport||typeof IntersectionObserver==='undefined'||timeline.tracks.length<16){setVisibleTrackBodies(undefined);return;}
+    setVisibleTrackBodies(undefined);
+    const observer=new IntersectionObserver(entries=>{
+      setVisibleTrackBodies(previous=>{
+        const visible=new Set(previous);
+        for(const entry of entries){
+          const id=(entry.target as HTMLElement).dataset.trackId;
+          if(id){if(entry.isIntersecting)visible.add(id);else visible.delete(id);}
+        }
+        return visible;
+      });
+    },{root:viewport,rootMargin:'160px 0px'});
+    viewport.querySelectorAll<HTMLElement>('.hv-track[data-track-id]').forEach(row=>observer.observe(row));
+    return()=>observer.disconnect();
+  },[navigation.scroll,timeline.tracks,collapsed]);
 
   const latestModel=useRef({project,timeline});latestModel.current={project,timeline};
   const activeProject=useRef<string|null>(project.id);
@@ -378,13 +446,13 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     future.current = [];
   }
 
-  const commitProject = useCallback((next: VideoProject) => {
+  const commitProject = useCallback((next: VideoProject,variantsEdited=false) => {
     const current = latestModel.current.project;
     if (activeProject.current !== current.id || next === current) return;
     const before=gesture.current??current;
     gesture.current = null;
     remember(before);
-    publish(syncVariantCuts(before,next));
+    publish(variantsEdited?next:syncVariantCuts(before,next));
   }, [publish]);
 
   const commit = useCallback((updated: VideoTimeline) => {
@@ -392,6 +460,69 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     if (updated !== snapshot.timeline) commitProject({ ...snapshot.project,
       timeline: replaceScene(snapshot.project.timeline??fallbackTimeline.current,scenePath.current,updated) });
   }, [commitProject]);
+
+  function openTranscript(trackId?:string){
+    seekTo(playing?transport.time():head);
+    setTranscript({timeline,scene:sceneKey,trackId,range:markedRange?range:undefined});
+  }
+
+  function applyTranscript(edited:VideoTimeline,cuts:TimeSpan[],ids:Map<string,string>){
+    const current=latestModel.current;
+    if(!transcript||transcript.scene!==sceneKey||current.timeline.clips!==transcript.timeline.clips||
+      current.timeline.tracks!==transcript.timeline.tracks||current.timeline.markers!==transcript.timeline.markers||
+      current.timeline.ranges!==transcript.timeline.ranges)throw Error('The edit changed during review. Reopen the transcript to review the current sequence.');
+    const updated={...edited,assets:current.timeline.assets};
+    if(scenePath.current.length)commit(updated);
+    else{
+      const active=current.project.sequence?.id??MAIN_SEQUENCE.id,links=current.project.linkedVariants,master=links?.[active]??active;
+      const sequences=current.project.sequences?.map(sequence=>{
+        if((links?.[sequence.id]??sequence.id)!==master)return sequence;
+        const {assets:_,...scene}=rippleTranscriptCuts({...sequence.scene,assets:updated.assets},cuts,sequence.fps,ids);
+        return {...sequence,scene};
+      });
+      commitProject({...current.project,timeline:updated,sequences},true);
+    }
+    setTranscript(undefined);setSelection([]);setLoop(undefined);setRange(undefined);setRangeMode(undefined);
+    seekTo(Math.min(durationOf(updated),cuts[0].start));
+    setNotice(`Applied ${cuts.length} transcript ${cuts.length===1?'cut':'cuts'}.`);
+  }
+
+  function openAspectReview(){
+    const at=playing?transport.time():head;
+    seekTo(at);setAspectReview(at);
+  }
+
+  function createAspect(aspect:ReviewAspect){
+    try{
+      const current=latestModel.current.project;
+      sequenceReviewHead.current=aspectReview??head;
+      commitProject(addLinkedVariant(current,aspect));
+    }catch(error){sequenceReviewHead.current=undefined;setError(String(error));}
+  }
+
+  function editAspect(id:string,edit:(timeline:VideoTimeline)=>VideoTimeline){
+    const current=latestModel.current.project,root=current.timeline;
+    if(!root)return;
+    if((current.sequence?.id??MAIN_SEQUENCE.id)===id){
+      const next=edit(root);
+      if(next!==root)commitProject({...current,timeline:next},true);
+      return;
+    }
+    const sequence=current.sequences?.find(item=>item.id===id);
+    if(!sequence)return;
+    const timeline={...sequence.scene,assets:root.assets},next=edit(timeline);
+    if(next!==timeline){
+      const {assets:_,...scene}=next;
+      commitProject({...current,sequences:current.sequences!.map(item=>item.id===id?{...item,scene}:item)},true);
+    }
+  }
+
+  function openAspectSequence(id:string,time:number){
+    const current=latestModel.current.project,next=switchSequence(current,id);
+    setAspectReview(undefined);
+    if(next===current){if(scenePath.current.length)changeScene([]);seekTo(time);}
+    else {sequenceReviewHead.current=time;commitProject(next);}
+  }
 
   function undo() {
     const current = latestModel.current.project;
@@ -455,20 +586,54 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       ||scenePath.current.join('/')!==compoundPath.join('/'))return;
     const current=snapshot.timeline.clips.find(clip=>clip.id===selectedClip.id);
     if(!current||snapshot.timeline.tracks.find(track=>track.id===current.trackId)?.locked)return;
-    if(current.linkId&&snapshot.timeline.clips.some(clip=>clip.id!==current.id&&clip.linkId===current.linkId)
-      &&(next.duration!==undefined&&next.duration!==current.duration||'holdFrame' in next||'sourceMap' in next)){
-      setError('Unlink this clip before changing its timing.');return;
-    }
+    const linked=current.linkId?snapshot.timeline.clips.filter(clip=>clip.id!==current.id&&clip.linkId===current.linkId):[];
+    const peerEdits=new Map<string,Partial<VideoClip>>();
+    const timingEdit=next.duration!==undefined&&next.duration!==current.duration||'holdFrame' in next||'sourceMap' in next;
+    try{
+      for(const peer of linked){
+        const peerTrack=snapshot.timeline.tracks.find(track=>track.id===peer.trackId);
+        const soundPair=peerTrack?.kind==='audio'||snapshot.timeline.tracks.find(track=>track.id===current.trackId)?.kind==='audio';
+        if(timingEdit){
+          if(!soundPair||!next.speedCurve||peerTrack?.locked||peer.holdFrame!==undefined||
+            Math.abs(peer.start-current.start)>1e-6||Math.abs(peer.duration-current.duration)>1e-6)
+            throw Error('Align and unlock linked audio before changing speed, or unlink the clips.');
+          const [lo,hi]=sourceBounds(current),[peerLo,peerHi]=sourceBounds(peer);
+          const curve=next.speedCurve.map(point=>({...point,rate:point.rate*(peerHi-peerLo)/(hi-lo)}));
+          const reverse=next.sourceMap![0].source>next.sourceMap!.at(-1)!.source;
+          peerEdits.set(peer.id,{...retimeClipCurve(peer,curve,reverse),maintainPitch:next.maintainPitch});
+        }else if(soundPair&&(next.maintainPitch!==undefined||next.gameplayAccents!==undefined)){
+          if(peerTrack?.locked)throw Error('Unlock the linked clip before changing its pitch setting.');
+          peerEdits.set(peer.id,{...(next.maintainPitch!==undefined?{maintainPitch:next.maintainPitch}:{}),
+            ...(next.gameplayAccents!==undefined?{gameplayAccents:next.gameplayAccents}:{})});
+        }
+      }
+    }catch(error){setError(String(error));return;}
     const updated={...current,...next};
+    if('fit' in next)delete updated.autoAspectFill;
     if(next.title!==undefined&&current.caption&&!next.caption)updated.caption={...current.caption,words:undefined};
     if(updated.fadeIn+updated.fadeOut>updated.duration)updated.fadeOut=Math.max(0,updated.duration-updated.fadeIn);
-    const result={...snapshot.timeline,clips:snapshot.timeline.clips.map(clip=>clip.id===current.id?updated:clip)};
+    const result={...snapshot.timeline,clips:snapshot.timeline.clips.map(clip=>clip.id===current.id?updated:
+      peerEdits.has(clip.id)?{...clip,...peerEdits.get(clip.id)}:clip)};
     if(preview)previewTimeline(result);else commit(result);
+  }
+  function updateAudioCrossfade(id:string,duration:number,preview=false){
+    if(!isCurrentScene())return;
+    try{
+      const current=latestModel.current.timeline,next=editAudioCrossfade(current,id,duration);
+      if(next!==current){if(preview)previewTimeline(next);else commit(next);}
+    }catch(error){setError(String(error));}
   }
   useEffect(()=>{void nativeMediaCapabilities().then(setCapabilities).catch(()=>setCapabilities(null));},[]);
   useEffect(()=>{if(isNativeMediaDesktop())void invoke<string[]>('list_system_fonts').then(setFonts).catch(()=>{});},[]);
+  // Dragging or splitting a title changes the timeline object, not the font
+  // faces. Do not reschedule a full imported-font preload for every pointer
+  // move; new families/weights still trigger immediately on fingerprint change.
+  const previewFontSignature=useMemo(()=>collectVideoFontFaces(timeline).map(face=>
+    `${face.family.toLocaleLowerCase()}:${face.weight}:${face.italic}`).join('|'),[timeline.clips]);
+  useEffect(()=>{void preloadVideoFonts(timeline).catch(()=>{});},[previewFontSignature]);
   useEffect(()=>{
-    const actions=[['export',exportVideo],['undo',undo],['redo',redo]] as const;
+    if(!active)return;
+    const actions=[['export',exportVideo],['publishing',()=>{setPlaying(false);setPublishingOpen(true);}],['undo',undo],['redo',redo]] as const;
     for(const [name,handler] of actions)window.addEventListener('huelith-video-'+name,handler);
     return()=>{for(const [name,handler] of actions)window.removeEventListener('huelith-video-'+name,handler);};
   });
@@ -485,7 +650,9 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   },[timeline.assets,project.id]);
   const sequenceId=project.sequence?.id??'main';
   const lastScene=useRef<{projectId:string;sequenceId:string}|undefined>(undefined);
+  const fitOnOpen=useRef(false);
   const restoreSequence=useRef<string|undefined>(undefined);
+  const sequenceReviewHead=useRef<number|undefined>(undefined);
   useEffect(()=>{
     setSources({});setOffline({});setBusy(false);setProgress('');setLoop(undefined);setRange(undefined);
     setShelf(undefined);history.current=[];future.current=[];gesture.current=null;clipboard.current=null;setCanPaste(false);
@@ -496,7 +663,13 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     const sequenceChanged=lastScene.current?.sequenceId!==sequenceId;
     lastScene.current={projectId:project.id,sequenceId};
     if(!projectChanged&&restoreSequence.current!==sequenceId){
-      if(sequenceChanged)changeScene([]);
+      if(sequenceChanged){
+        changeScene([]);
+        if(sequenceReviewHead.current!==undefined){
+          setHead(Math.min(durationOf(rootTimeline),frameTime(sequenceReviewHead.current,project.fps)));
+          sequenceReviewHead.current=undefined;
+        }
+      }
       return;
     }
     const saved=readVideoView(project.id);
@@ -515,8 +688,12 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     setHead(savedScene?cap(savedScene.head,0,durationOf(restored)):0);
     setSelection(savedScene?savedScene.selection.filter(id=>restored.clips.some(clip=>clip.id===id)):[]);
     setZoom(saved?cap(saved.zoom,.04,zoomMax):60);
+    fitOnOpen.current=!savedScene;
     setCompoundPath(restored===rootTimeline?[]:savedScene!.path);
   },[project.id,sequenceId]);
+  useEffect(()=>{
+    if(fitOnOpen.current&&navigation.viewport.width>64&&total>0){fitOnOpen.current=false;fitProject();}
+  },[navigation.viewport.width,total,project.id,sequenceId]);
   const viewPosition=useRef({head,zoom,selection,path:compoundPath,sequenceId});
   viewPosition.current={head,zoom,selection,path:compoundPath,sequenceId};
   useEffect(()=>{
@@ -556,21 +733,24 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     let publishedAt = -Infinity;
     function tick(timestamp: number) {
       const time = transport.time();
-      const ended = direction === 1 ? time >= total : time <= 0;
+      const previewEnd=playOnceEnd.current;
+      const reachedPreviewEnd=previewEnd!==undefined&&time>=previewEnd;
+      const ended = reachedPreviewEnd||(direction === 1 ? time >= total : time <= 0);
       if (ended || timestamp - publishedAt >= 1000 / 30) {
         publishedAt = timestamp;
-        setHead(time);
+        setHead(reachedPreviewEnd?previewEnd:time);
       }
       if (ended) setPlaying(false);
       else frame = requestAnimationFrame(tick);
     }
 
     let frame = requestAnimationFrame(tick);
-    return () => { cancelAnimationFrame(frame); transport.pause(); };
+    return () => { cancelAnimationFrame(frame); transport.pause();playOnceEnd.current=undefined; };
     // Sample the playhead once when this run begins.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, total, direction]);
   useEffect(()=>{
+    if(!active)return;
     function key(e:KeyboardEvent){const target=e.target as HTMLElement;
       const space=e.code==='Space'||e.key===' '||e.key==='Spacebar';
       const unmodified=!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
@@ -778,7 +958,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         const result=placeLibraryMedia({...next,tracks:[...next.tracks,lane]},audio,anchor?.start??head,lane.id,undefined,project.fps);
         if(anchor&&sourceBounds(anchor)[1]>output.duration+1e-6)throw Error('This audio stream is shorter than the source edit.');
         next={...result.timeline,clips:result.timeline.clips.map(clip=>clip.id===result.clip.id&&anchor
-          ?{...clip,sourceIn:anchor.sourceIn,sourceMap:anchor.sourceMap,duration:anchor.duration,volume:anchor.volume,
+          ?{...clip,sourceIn:anchor.sourceIn,sourceMap:anchor.sourceMap,maintainPitch:anchor.maintainPitch,gameplayAccents:anchor.gameplayAccents,duration:anchor.duration,volume:anchor.volume,
             volumeKeys:anchor.volumeKeys,fadeIn:anchor.fadeIn,fadeOut:anchor.fadeOut,linkId}:clip)};
       }
       if(anchor){
@@ -786,30 +966,6 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         next={...next,clips:next.clips.map(clip=>clip.id===anchor.id?{...clip,audioMuted:true,linkId}:clip)};
       }
       commit(next);setNotice(mode==='voice'?'Added cleaned voice to a dialogue track.':`Added ${outputs.length} independent audio stream(s).`);
-    }catch(error){if(isCurrentScene())setError(String(error));}
-    finally{if(activeProject.current===project.id){setBusy(false);setProgress('');}}
-  }
-  async function preservePitch(){
-    const clip=selectedClip,asset=clip&&assetOf(clip);
-    if(busy||!clip||!asset||asset.kind==='image'||asset.hasAudio===false)return;
-    setBusy(true);setError('');setProgress('Baking pitch-preserved audio…');
-    try{
-      if(clip.linkId&&timeline.clips.some(item=>item.id!==clip.id&&item.linkId===clip.linkId))throw Error('Unlink or remove the existing companion audio before baking pitch.');
-      const [prepared]=await prepareRecording(asset.path,'pitch',project.fps,pitchTiming(clip));
-      if(!isCurrentScene())return;
-      const current=latestModel.current.timeline;
-      if(!current.clips.includes(clip))throw Error('The source clip changed while preparing the audio.');
-      if(current.tracks.length>=24||current.clips.length>=4096||current.assets.length>=512)throw Error('Free a track, clip and media slot first.');
-      const audio={...makeAsset(asset.name+' · Preserved pitch',prepared.path,'audio',prepared.duration),hasAudio:true};
-      const track={id:crypto.randomUUID(),kind:'audio' as const,name:'Preserved pitch',muted:false,locked:false};
-      const linkId=crypto.randomUUID();
-      const sound:VideoClip={id:crypto.randomUUID(),trackId:track.id,assetId:audio.id,sourceIn:0,duration:clip.duration,start:clip.start,
-        x:0,y:0,scale:1,rotation:0,opacity:1,volume:clip.volume,volumeKeys:clip.volumeKeys,fadeIn:clip.fadeIn,fadeOut:clip.fadeOut,
-        audioFadeIn:clip.audioFadeIn,audioFadeOut:clip.audioFadeOut,pan:clip.pan,panKeys:clip.panKeys,channelMode:clip.channelMode,
-        voice:clip.voice,ducking:clip.ducking,linkId};
-      commit({...current,assets:[...current.assets,audio],tracks:[...current.tracks,track],clips:[
-        ...current.clips.map(item=>item.id===clip.id?{...item,linkId,audioMuted:true}:item),sound]});
-      setNotice('Pitch-preserved audio is linked to the retimed clip.');
     }catch(error){if(isCurrentScene())setError(String(error));}
     finally{if(activeProject.current===project.id){setBusy(false);setProgress('');}}
   }
@@ -853,6 +1009,30 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         &&result.tracks.find(track=>track.id===clip.trackId)?.kind==='video'&&!clip.crop?{...clip,fit:'fill' as const}:clip)}:result;
       commitProject({...next,timeline:portrait,width,height});
       setEditorialOpen(false);changeScene([]);setSelected(null);seekTo(0);
+    }catch(error){setError(String(error));}
+  }
+  function setCanvasFormat(format:CanvasSize|'original'){
+    try{
+      const current=latestModel.current.project,next=changeCanvasFormat(current,format);
+      if(current===next)return;
+      seekTo(playing?transport.time():head);
+      commitProject(next);
+      setGuide(next.height>next.width);
+    }catch(error){setError(String(error));}
+  }
+  function createShort(){
+    if(!isCurrentScene()||scenePath.current.length)return;
+    try{
+      const current=latestModel.current.project,root=current.timeline;
+      if(!root?.clips.length)return;
+      const span=markedRange?range:selectedExport;
+      const montage=span?assembleHighlights(root,[{...span,id:'short-range',name:'Short range'}]):root;
+      const copy=addSequence(current,'Short · 9:16',true);
+      const next=changeCanvasFormat({...copy,timeline:montage},{width:1080,height:1920});
+      sequenceReviewHead.current=span?0:head;
+      commitProject(next.timeline===montage?{...next,timeline:frameFootageForCanvas(montage,'fill')}:next);
+      setGuide(true);setPlaying(false);
+      setNotice('Vertical copy created. Reframe shots and review titles before exporting.');
     }catch(error){setError(String(error));}
   }
   async function makeMulticam(method:'timeline'|'waveform'|'timecode'){
@@ -946,6 +1126,25 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       }
     }catch(error){setError(String(error));}
   }
+
+  function animateBeatSpeed(){
+    if(!selectedClip)return;
+    const {timeline:current}=latestModel.current;
+    const clip=current.clips.find(item=>item.id===selectedClip.id);
+    if(!clip)return;
+    const linked=current.clips.filter(item=>item.id===clip.id||clip.linkId&&item.linkId===clip.linkId);
+    try{
+      if(linked.some(item=>{
+        const asset=current.assets.find(media=>media.id===item.assetId);
+        return !asset||asset.kind==='image'||Math.abs(item.start-clip.start)>1e-7||Math.abs(item.duration-clip.duration)>1e-7||
+          current.tracks.find(track=>track.id===item.trackId)?.locked;
+      }))throw Error('Beat speed ramps need unlocked, time-aligned video or audio clips.');
+      const at=playing?transport.time():head;
+      const patches=new Map(linked.map(item=>[item.id,retimeOnBeats(item,beats,at,project.fps)]));
+      commit({...current,clips:current.clips.map(item=>patches.has(item.id)?{...item,...patches.get(item.id)}:item)});
+      setNotice('Added editable speed ramps around nearby beats.');
+    }catch(error){setError(String(error));}
+  }
   function insertText(template?:TextTemplate,at=head,trackId?:string,fallback='Your text'){try{
     const current=latestModel.current.timeline;
     if(current.clips.length>=4096)throw Error('The timeline clip limit is reached.');
@@ -1024,7 +1223,8 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   }
 
   function dropLibraryCard(card:VideoLibraryCard,target:TimelineDrop) {
-    if('id' in card&&['effect','filter','transition','text','sticker'].includes(card.kind))noteCatalogUse(card.kind+':'+card.id);
+    const catalogKey=libraryCatalogKey(card);
+    if(catalogKey)noteCatalogUse(catalogKey);
     setError('');
     if(target.kind==='apply'){
       applyClipCard(card,target.clipId,target.time,target.transition);
@@ -1122,12 +1322,13 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     let tracks=timeline.tracks;
     let track=tracks.find(item=>item.kind==='audio'&&!item.locked&&!item.muted&&!timeline.clips.some(other=>other.trackId===item.id&&other.start<clip.start+clip.duration&&other.start+other.duration>clip.start));
     if(!track){
-      if(tracks.length>=24){setError('Free an audio track before separating sound.');return;}
+      if(tracks.length>=MAX_VIDEO_TRACKS){setError('Free an audio track before separating sound.');return;}
       track={id:crypto.randomUUID(),name:'Separated audio',kind:'audio',muted:false,locked:false};tracks=[...tracks,track];
     }
     const linkId=clip.linkId??crypto.randomUUID();
     const audio:VideoClip={id:crypto.randomUUID(),linkId,trackId:track.id,assetId:asset.id,title:`${asset.name} · audio`,start:clip.start,sourceIn:clip.sourceIn,
-      duration:clip.duration,volume:clip.volume,fadeIn:clip.fadeIn,fadeOut:clip.fadeOut,sourceMap:clip.sourceMap,volumeKeys:clip.volumeKeys,
+      duration:clip.duration,volume:clip.volume,fadeIn:clip.fadeIn,fadeOut:clip.fadeOut,sourceMap:clip.sourceMap,
+      maintainPitch:clip.maintainPitch,gameplayAccents:clip.gameplayAccents,speedCurve:clip.speedCurve,volumeKeys:clip.volumeKeys,
       ducking:clip.ducking,opacity:1,x:0,y:0,scale:1,rotation:0};
     commit({...timeline,tracks,clips:[...timeline.clips.map(item=>item.id===clip.id?{...item,audioMuted:true,linkId}:item),audio]});
     setSelected(audio.id);
@@ -1146,7 +1347,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
   }
 
   function insertAdjustment() {
-    if(timeline.tracks.length>=24||timeline.clips.length>=4096){setError('Free a track or clip before adding an adjustment layer.');return;}
+    if(timeline.tracks.length>=MAX_VIDEO_TRACKS||timeline.clips.length>=4096){setError('Free a track or clip before adding an adjustment layer.');return;}
     const track={id:crypto.randomUUID(),name:'Adjustment',kind:'video' as const,purpose:'adjustment' as const,muted:false,locked:false};
     const clip:VideoClip={id:crypto.randomUUID(),trackId:track.id,adjustment:true,title:'Adjustment layer',start:cap(head,0,MAX_TIMELINE-.1),sourceIn:0,
       duration:Math.max(.1,Math.min(MAX_TIMELINE-head,Math.max(3,total-head))),volume:0,opacity:1,fadeIn:0,fadeOut:0,x:0,y:0,scale:1,rotation:0,effects:[]};
@@ -1192,6 +1393,15 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     if(!picked.length)return;
     const start=Math.min(...picked.map(clip=>clip.start)),end=Math.max(...picked.map(clipEnd));
     changeZoom((navigation.viewport.width-32)/Math.max(1/project.fps,end-start),true,{seconds:start,pixels:16});
+  }
+
+  function fitProject(){
+    if(total>0)changeZoom(Math.max(1,navigation.viewport.width-32)/total,true);
+  }
+
+  function zoomToPlayhead(){
+    const width=Math.max(1,navigation.viewport.width);
+    changeZoom(Math.max(zoom,width/8),false,{seconds:playing?transport.time():head,pixels:width/2});
   }
 
   function jumpKey(direction:-1|1){
@@ -1284,6 +1494,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       :{start:current&&current.start<time?current.start:0,end:time});
   }
   function clearTimelineRange(){
+    if(playOnceEnd.current!==undefined){playOnceEnd.current=undefined;setHead(transport.time());setPlaying(false);}
     rangeGesture.current=null;
     if(marqueeElement.current)marqueeElement.current.hidden=true;
     setRangeMode(undefined);setRange(undefined);
@@ -1291,6 +1502,11 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       if(playing)setHead(transport.time());
       setPlaying(false);setLoop(undefined);
     }
+  }
+  function previewMarkedRange(){
+    if(playing||!markedRange||!range||range.end<=range.start)return;
+    playOnceEnd.current=range.end;
+    setLoop(undefined);setTailPreview(undefined);setHead(range.start);setDirection(1);setPlaying(true);
   }
   function selectionStart(event:PointerEvent<HTMLElement>,trackId:string){
     if(!rangeMode||event.button!==0)return false;
@@ -1387,7 +1603,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       let track=current.tracks.find(item=>item.kind==='audio'&&item.name==='Voiceover'&&!item.locked
         &&!current.clips.some(clip=>clip.trackId===item.id&&clip.start<voiceStart.current+take.duration&&clipEnd(clip)>voiceStart.current));
       if(!track){
-        if(current.tracks.length>=24)throw Error('Free an audio track before inserting this take.');
+        if(current.tracks.length>=MAX_VIDEO_TRACKS)throw Error('Free an audio track before inserting this take.');
         track={id:crypto.randomUUID(),kind:'audio',name:'Voiceover',muted:false,locked:false,purpose:'dialogue'};
       }
       const result=placeLibraryMedia({...current,tracks:current.tracks.includes(track)?current.tracks:[...current.tracks,track]},
@@ -1409,7 +1625,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       const others=scene.clips.filter(item=>item.id!==clip.id);
       const shared=others.some(item=>item.trackId===clip.trackId&&item.start<span.end&&clipEnd(item)>span.start);
       const track=shared?{id:crypto.randomUUID(),kind:'audio' as const,name:'Fitted music',muted:false,locked:false}:selectedTrack!;
-      if(shared&&scene.tracks.length>=24)throw Error('Free a track for the fitted music.');
+      if(shared&&scene.tracks.length>=MAX_VIDEO_TRACKS)throw Error('Free a track for the fitted music.');
       if(others.length+parts.length>4096)throw Error('The proposed cuts exceed the clip limit.');
       setSoundtrack({parts:parts.map(item=>({...item,trackId:track.id})),track,span,original:clip});
     }catch(reason){setError(String(reason));}
@@ -1560,7 +1776,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     commit({...timeline,clips:timeline.clips.map(clip=>editable.has(clip.id)?{...clip,grade:structuredClone(grade)}:clip)});
   }
 
-  async function collectProject(){
+  async function collectProject(included:readonly string[]=[]){
     if(busy||!isNativeMediaDesktop())return;
     const origin=project.id;
     setError('');
@@ -1571,11 +1787,24 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       setBusy(true);setProgress('Collecting project media…');
       const snapshot=latestModel.current.project;
       const root=snapshot.timeline??fallbackTimeline.current;
-      const assets=await Promise.all(root.assets.map(async asset=>({...asset,path:await resolvedAssetPath(asset)})));
+      const extra=new Set(included);
+      const selected=root.assets.filter(asset=>extra.has(asset.id)||sceneUsesAsset(root,asset.id)||
+        snapshot.sequences?.some(sequence=>sceneUsesAsset(sequence.scene,asset.id)));
+      const assets=await Promise.all(selected.map(async asset=>({...asset,path:await resolvedAssetPath(asset)})));
       const path=await invoke<string>('video_collect_project',{directory,contents:JSON.stringify({...snapshot,timeline:{...root,assets}})});
       if(activeProject.current===origin)setNotice(`Portable copy saved to ${path}`);
     }catch(error){if(activeProject.current===origin)setError(String(error));}
     finally{if(activeProject.current===origin){setBusy(false);setProgress('');}}
+  }
+
+  async function removeProxy(asset:VideoAsset){
+    const origin=project.id;
+    proxyOff.current.add(`${origin}:${asset.id}`);
+    setProxies(current=>{const next={...current};delete next[asset.id];return next;});
+    try {
+      const removed=await invoke<boolean>('video_remove_cached_proxy',{input:asset.path});
+      if(activeProject.current===origin)setNotice(removed?'Cached proxy removed. Preview uses the original media.':'Preview uses the original media.');
+    }catch(error){if(activeProject.current===origin)setError(String(error));}
   }
 
   async function savePlayheadFrame() {
@@ -1584,16 +1813,32 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     // silently change which frame the user asked to save.
     const request = {
       timeline: structuredClone(timeline),
-      time: Math.max(0, Math.min(head, Math.max(0, total - 1 / project.fps))),
+      time: captureTime(playing?transport.time():head),
       width: project.width, height: project.height, fps: project.fps,
       projectName: project.name,
     };
     setFrameSaving(true); setError('');
     try {
       const saved = await saveTimelineFramePng(request, isNativeMediaDesktop());
-      if (saved) setNotice(saved === 'download' ? 'PNG frame downloaded' : 'PNG frame saved');
+      if (saved&&isCurrentScene()) setNotice('PNG frame saved');
     } catch (reason) { setError(`Could not save PNG frame: ${String(reason)}`); }
     finally { setFrameSaving(false); }
+  }
+
+  function captureTime(at:number){
+    return Math.max(0,Math.min(at,(Math.ceil(total*project.fps-1e-7)-1)/project.fps));
+  }
+
+  async function editPlayheadFrame(){
+    if(frameSaving||!onEditFrame||!timeline.clips.length)return;
+    const at=playing?transport.time():head;
+    const time=captureTime(at);
+    seekTo(at);setFrameSaving(true);setError('');
+    try{
+      const frame=await renderEditableFrame({timeline,width:project.width,height:project.height,fps:project.fps,time,projectName:project.name});
+      if(isCurrentScene())onEditFrame(frame);
+    }catch(reason){if(isCurrentScene())setError(`Could not open the playhead frame. ${String(reason)}`);}
+    finally{setFrameSaving(false);}
   }
 
   function exportVideo(){
@@ -1601,7 +1846,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     if(!timeline.clips.length){setError('Add media to the timeline before exporting.');return;}
     setPlaying(false);setExportOpen(true);
   }
-  const issues=useMemo(()=>exportOpen?reviewExport(timeline,offline,fonts):[],[exportOpen,timeline,offline,fonts]);
+  const issues=useMemo(()=>exportOpen||advancedDelivery?reviewExport(timeline,offline,fonts):[],[exportOpen,advancedDelivery,timeline,offline,fonts]);
   function queueExports(settings:VideoExportSettings[]){
     const snapshot=structuredClone(timeline),sequences=structuredClone(project.sequences??[]);
     const requests=settings.map(request=>{
@@ -1617,11 +1862,12 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     aria-label="Video Editor workspace" onClickCapture={libraryDrag.onClickCapture}
     {...fileDrop.handlers}
     onDragStart={event=>event.preventDefault()} onContextMenu={event=>event.preventDefault()}>
+    <VideoAmbientLight workspace={shell} suspended={!!drag||!!libraryDrag.hover||!!fileDrop.over||navigation.scrubbing||sliderScrubbing}/>
     <VideoStudioHints workspace={shell}/>
     {fileDrop.over&&<div className="hv-file-drop-notice" role="status">
       {fileDrop.over==='timeline'?'Release files to place clips at this point':'Release files or folders to import into Media'}
     </div>}
-    <div ref={libraryDrag.ghost} className={`hv-library-drag-ghost${libraryDrag.hover?.target?' is-valid':''}`} hidden={!libraryDrag.hover} aria-hidden="true">
+    <div ref={libraryDrag.ghost} className={`hv-library-drag-ghost${libraryDrag.hover?.target||libraryDrag.hover?.bin!==undefined?' is-valid':''}`} hidden={!libraryDrag.hover} aria-hidden="true">
       {libraryDrag.hover&&<>
         <div className="hv-drag-art">
           {libraryDrag.hover.artwork ? 'image' in libraryDrag.hover.artwork
@@ -1632,7 +1878,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
           <span className="hv-drag-kind">{libraryDrag.hover.kind==='asset'?'media':libraryDrag.hover.kind}</span>
         </div>
         <div className="hv-drag-label"><strong>{libraryDrag.hover.name}</strong>
-          <small>{libraryDrag.hover.target?.kind==='apply'?'Release to apply':
+          <small>{libraryDrag.hover.bin!==undefined?`Move to ${libraryDrag.hover.bin||'Unfiled'}`:libraryDrag.hover.target?.kind==='apply'?'Release to apply':
             libraryDrag.hover.target?'Release to place':'Drop on a compatible clip or track'}</small></div>
       </>}
     </div>
@@ -1645,7 +1891,11 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       <VideoPaneSplitter side="library" swapped={preferences.layout.swap} workspace={workspaceElement} layout={preferences.layout} onCommit={savePaneSize}/>
       <VideoPaneSplitter side="inspector" swapped={preferences.layout.swap} workspace={workspaceElement} layout={preferences.layout} onCommit={savePaneSize}/>
       <VideoLibraryPane project={project} timeline={timeline} sources={sources} offline={offline} head={head} playing={playing} selected={selectedClip} selectedIds={selection} onUserPreset={applyPreset} onCardDrag={libraryDrag.start} sceneKey={sceneKey} locked={!!selectedTrack?.locked} busy={busy}
+        captionRange={markedRange?range:undefined} onCancelJob={jobs.cancel} onTranscript={openTranscript}
+        onCaptionReplay={(start,end)=>{setTailPreview(undefined);setLoop({start,end});setHead(start);setDirection(1);setPlaying(true);}}
         onImportFolder={isNativeMediaDesktop()?()=>void chooseMediaFolder():undefined} onBatchRelink={isNativeMediaDesktop()?()=>void batchRelink():undefined}
+        onCollectMedia={isNativeMediaDesktop()?ids=>void collectProject(ids):undefined}
+        onRemoveProxy={isNativeMediaDesktop()?asset=>void removeProxy(asset):undefined}
         onImportLocal={isNativeMediaDesktop()?entry=>void importPaths([entry.path]):undefined}
         onOpenSequence={id=>{try{commitProject(switchSequence(project,id));}catch(error){setError(String(error));}}}
         onOpenCompound={id=>changeScene([...compoundPath,id])}
@@ -1656,7 +1906,12 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         onRecordingTool={isNativeMediaDesktop()?(asset,mode)=>void recordingTool(asset,mode):undefined} onRelink={asset=>void relink(asset)}
         onRemoveAsset={asset=>{if(sceneUsesAsset(rootTimeline,asset.id)||project.sequences?.some(sequence=>sceneUsesAsset(sequence.scene,asset.id))){setError('Remove this media from the timeline before removing it from the library.');return;}commit({...timeline,assets:timeline.assets.filter(a=>a.id!==asset.id)});}}
         onText={insertText} onGraphic={insertGraphic} onSticker={sticker=>void insertSticker(sticker)} onAudio={item=>void insertAudio(item)} onEffects={updateEffects}
-        onClipCard={card=>applyClipCard(card)} onClip={updateClip} onTimeline={commit} onProject={patch=>commitProject({...project,...patch})} onCommit={finishGesture}
+        onClipCard={card=>applyClipCard(card)} onClip={updateClip} onTimeline={commit} onProject={patch=>{
+          const current=latestModel.current.project;
+          if(patch.width!==undefined||patch.height!==undefined)
+            setCanvasFormat({width:patch.width??current.width,height:patch.height??current.height});
+          else commitProject({...current,...patch});
+        }} onCommit={finishGesture}
         onSeek={seekTo} gradeBypass={!!selected&&gradeBypass===selected} onGradeBypass={()=>setGradeBypass(gradeBypass===selected?undefined:selected)}
         onGradeFrame={gradeFrame} onComposition={insertComposition} onError={setError} onAudition={auditionCard}/>
       <section ref={monitorStage} className="hv-stage hv-card" aria-label="Video preview">
@@ -1681,7 +1936,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
           }}>
           <VideoPreviewCanvas key={`${project.id}:${project.sequence?.id??'main'}:${compoundPath.join('/')}`} timeline={original?originalTimeline:displayTimeline}
             width={project.width} height={project.height} quality={previewQuality} fps={project.fps} time={displayHead} playing={monitorClock.playing} transport={transport} synchronizeStart
-            interactive={monitorClock.interactive} cacheRequest={cacheRequest} onError={setError}/>
+            interactive={monitorClock.interactive} cacheRequest={cacheRequest} onCacheStatus={setCacheStatus} onPerformanceInfo={showPerformance} onError={setError}/>
           {auditionResult&&activeAudition&&<span className="hv-audition-badge">Clip preview · {activeAudition.name}</span>}
           {compare&&!original&&selectedClip&&<div className="hv-compare-image" style={{clipPath:`inset(0 ${100-divider}% 0 0)`}}>
             <VideoPreviewCanvas timeline={originalTimeline} width={project.width} height={project.height} fps={project.fps} time={displayHead}
@@ -1705,7 +1960,8 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
             }}><i aria-hidden="true">↔</i></div>}
           {original&&<span className="hv-view-badge">Original clip</span>}
           {skim!==undefined&&!playing&&<span className="hv-view-badge">Skim · {skim.toFixed(2)} s</span>}
-          {guide&&<div className="hv-safe-guide" aria-hidden="true" style={{inset:guideInset+'%'}}><i/><b/></div>}
+          {guide&&<div className="hv-safe-guide" aria-hidden="true" style={{inset:project.height>project.width?
+            `${guideInset}% ${Math.max(14,guideInset)}% ${Math.max(22,guideInset)}% ${guideInset}%`:guideInset+'%'}}><i/><b/></div>}
           {!titleEdit&&!compare&&!auditionResult&&!playing&&selectedClip&&
             (transformClip===selectedClip.id||activeInspector==='Video'&&videoPage==='Basic'&&selectedTrack?.kind==='title')&&liveClips.some(clip=>clip.id===selectedClip.id)&&!selectedTrack?.locked&&selectedTrack?.kind!=='audio'&&!selectedClip.adjustment&&
             <VideoTransformOverlay key={selectedClip.id} clip={selectedClip} asset={assetOf(selectedClip)} time={previewHead} width={project.width} height={project.height} showGuide={trackGuide===selectedClip.id}
@@ -1744,9 +2000,13 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
             <button aria-label="Next frame (Right)" data-hint="Next frame · Right arrow" onClick={()=>stepFrame(1)}><FastForward/></button>
             <button aria-label="Jump to end" data-hint="Jump to end" onClick={()=>seekTo(total)}><SkipNext/></button>
           </div>
-          <VideoMonitorActions aspect={aspectLabel(project.width,project.height)} settingsOpen={monitorTools}
+          <VideoMonitorActions aspect={aspectLabel(project.width,project.height)} size={project}
+            original={project.sequence?.formatOrigin} settingsOpen={monitorTools}
+            onFormat={!compoundPath.length?setCanvasFormat:undefined}
+            shortFromRange={markedRange||!!selectedExport} onShort={rootTimeline.clips.length&&!compoundPath.length?createShort:undefined}
             onSettings={()=>setMonitorTools(value=>!value)} saving={frameSaving} canSave={timeline.clips.length>0}
-            onSaveFrame={()=>void savePlayheadFrame()} muted={monitorMuted} onMute={()=>setMonitorMuted(value=>!value)}
+            onSaveFrame={()=>void savePlayheadFrame()} onEditFrame={onEditFrame?()=>void editPlayheadFrame():undefined}
+            muted={monitorMuted} onMute={()=>setMonitorMuted(value=>!value)}
             onFullscreen={()=>{
               const action=document.fullscreenElement?document.exitFullscreen():monitorStage.current?.requestFullscreen();
               void action?.catch(error=>setError(String(error)));
@@ -1758,18 +2018,26 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
           <input type="range" aria-label="Scrub timeline" min={0} max={Math.max(.01,total)} step={1/project.fps} value={Math.min(head,total)}
             onPointerDown={()=>setSliderScrubbing(true)} onPointerUp={()=>setSliderScrubbing(false)} onPointerCancel={()=>setSliderScrubbing(false)}
             onBlur={()=>setSliderScrubbing(false)} onChange={(e:ChangeEvent<HTMLInputElement>)=>seekTo(Number(e.target.value))}/></label>
-          <label className="hv-field">Preview resolution
-          <select className="hv-preview-quality" aria-label="Preview resolution" value={previewQuality} onChange={event=>setPreviewQuality(+event.target.value)}>
-            <option value={0}>Auto</option><option value={1}>Full</option><option value={.5}>½ preview</option><option value={.25}>¼ preview</option>
-          </select></label>
+          <div className="hv-field">Preview resolution
+            <StudioSelect label="Preview resolution" value={String(previewQuality)} onChange={value=>setPreviewQuality(Number(value))}
+              options={[{value:'0',label:'Auto · stable ½'},{value:'1',label:'Full resolution'},{value:'0.5',label:'½ preview'},{value:'0.25',label:'¼ preview'}]}/>
+          </div>
         <div className="hv-monitor-tools hv-inline-actions">
-          <button disabled={playing||!total||head>=total} data-hint="Cache upcoming frames at the preview resolution"
-            onClick={()=>setCacheRequest(value=>value+1)}>Cache frames</button>
+          <button disabled={!cacheStatus.active&&(playing||!total||head>=total)} data-hint="Cache up to 8 seconds losslessly at this preview resolution · 128 MiB budget"
+            onClick={()=>setCacheRequest(value=>cacheStatus.active?-Math.abs(value):Math.abs(value)+1)}>
+            {cacheStatus.active?'Cancel caching':'Cache frames'}</button>
+          {(cacheStatus.active||cacheStatus.completed>0)&&<span role="status" className="hv-cache-status">
+            {cacheStatus.active?'Caching':'Cached'} {cacheStatus.completed}/{cacheStatus.total} frames · {(cacheStatus.bytes/1048576).toFixed(0)} MiB
+          </span>}
           <button disabled={!selectedClip} data-hint="Alt+B" onPointerDown={event=>{if(event.button===0){event.currentTarget.setPointerCapture(event.pointerId);setOriginal(true);}}}
             onPointerUp={()=>setOriginal(false)} onLostPointerCapture={()=>setOriginal(false)}
             onKeyDown={event=>{if(event.key===' '){event.preventDefault();setOriginal(true);}}} onKeyUp={event=>{if(event.key===' ')setOriginal(false);}}>Hold original</button>
           <button disabled={!selectedClip} aria-pressed={compare} onClick={()=>setCompare(!compare)}>Compare</button>
           <button aria-pressed={guide} onClick={()=>setGuide(!guide)}>Safe area</button>
+          <button disabled={!rootTimeline.clips.length||compoundPath.length>0} onClick={openAspectReview}>Aspect review</button>
+          <button type="button" aria-pressed={performanceOpen} onClick={()=>{
+            setPerformanceInfo(lastPerformance.current);setPerformanceOpen(value=>!value);
+          }}>Performance</button>
           {selectedTrack?.kind==='title'&&selectedClip&&!selectedClip.shape&&!selectedTrack.locked&&<button onClick={()=>{
             setPlaying(false);setTitleEdit({id:selectedClip.id,text:selectedClip.title??''});
           }}>Edit title</button>}
@@ -1779,6 +2047,10 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
             publish({...current,sequence:{...current.sequence??MAIN_SEQUENCE,safeInset:event.target.valueAsNumber}});
           }} onPointerUp={finishGesture} onPointerCancel={finishGesture} onKeyUp={finishGesture} onBlur={finishGesture}/>{guideInset}%</label>}
         </div></div>}
+        {performanceOpen&&<aside className="hv-monitor-performance" aria-label="Preview performance">
+          <strong>Preview performance</strong><span>{performanceInfo||'Waiting for a rendered frame'}</span>
+          <button type="button" aria-label="Close performance panel" onClick={()=>setPerformanceOpen(false)}><Close fontSize="small"/></button>
+        </aside>}
       </section>
       <aside className="hv-inspector hv-card"><div className="hv-heading"><h3>Inspector</h3>
         {selectedClip&&<button type="button" className="hv-auto-key" aria-pressed={autoKey}
@@ -1893,17 +2165,23 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
               </div>
             </fieldset>}
           </>}
+          {activeInspector==='Audio' && selectedAsset && project.musicSources?.some(link => link.assetId === selectedAsset.id) &&
+            <div className="hv-linked-music" style={{display:'flex',gap:10,alignItems:'center',padding:'12px',marginBottom:8,border:'1px solid #7e5bc1',borderRadius:12}}>
+              <div style={{flex:1}}><strong>Music Studio composition</strong><small style={{display:'block',opacity:.72}}>Linked MIDI arrangement — edit and render a new soundtrack.</small></div>
+              <button type="button" onClick={() => onEditLinkedMusic?.(selectedAsset.id)} disabled={!onEditLinkedMusic}>Edit in Music Studio</button>
+            </div>}
           {activeInspector==='Audio'&&<VideoAudioControls clip={selectedClip} asset={selectedAsset} clock={clipClock}
             disabled={!!selectedTrack?.locked} dialogue={selectedTrack?.purpose==='dialogue'} onChange={updateClip} onCommit={finishGesture}
             onSeparate={separateAudio} onDialogue={toggleDialogue} onDetect={()=>void detectBeats()} analyzing={beatBusy}
             onMatchLoudness={isNativeMediaDesktop()&&selectedAsset?.hasAudio!==false&&selectedClip.holdFrame===undefined&&selectedClip.assetId
               ?()=>{setPlaying(false);setSourceAnalysis('loudness');}:undefined}/>}
           {activeInspector==='Speed'&&<fieldset disabled={!!selectedTrack?.locked}>
-            <VideoAdvancedClipControls section="speed" clip={selectedClip} asset={selectedAsset} time={head} fps={project.fps}
+            <VideoAdvancedClipControls key={selectedClip.id} section="speed" clip={selectedClip} asset={selectedAsset} time={head} fps={project.fps}
               visual={selectedTrack?.kind!=='audio'} onChange={updateClip} onCommit={finishGesture} onError={setError}
+              linkedAudio={!!selectedClip.linkId&&timeline.clips.some(clip=>clip.id!==selectedClip.id&&clip.linkId===selectedClip.linkId&&
+                timeline.tracks.some(track=>track.id===clip.trackId&&track.kind==='audio'))}
               onAnalyzeScenes={isNativeMediaDesktop()&&selectedAsset?.kind==='video'&&selectedClip.holdFrame===undefined
-                ?()=>{setPlaying(false);setSourceAnalysis('scene');}:undefined}
-              onPreservePitch={isNativeMediaDesktop()&&!busy&&selectedAsset?.hasAudio!==false?()=>void preservePitch():undefined}/>
+                ?()=>{setPlaying(false);setSourceAnalysis('scene');}:undefined}/>
           </fieldset>}
           {activeInspector==='Animation'&&<>
             <VideoClipAnimation clip={selectedClip} fps={project.fps} disabled={!!selectedTrack?.locked} onChange={updateClip}
@@ -1922,7 +2200,15 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
             }}><option value="">Choose tracked clip…</option>{timeline.clips.filter(clip=>clip.id!==selectedClip.id&&clip.smart?.track
               &&clip.start<selectedClip.start+selectedClip.duration&&clip.start+clip.duration>selectedClip.start).map(clip=>
               <option key={clip.id} value={clip.id}>{clip.title??assetOf(clip)?.name??'Tracked clip'} · {sec(clip.start)}</option>)}</select></label>
+            {selectedAsset?.kind==='video'&&selectedClip.smart?.track&&<button type="button" onClick={()=>{
+              try{
+                const mask=bakeTrackedMask(selectedClip,selectedAsset,project.width,project.height);
+                updateClip({mask});setVideoPage('Mask');
+                setNotice(`Added ${mask.keys?.x?.length??0} mask position keys. Adjust Left and Top or drag the mask to correct it.`);
+              }catch(error){setError(String(error));}
+            }}>Track mask into keyframes</button>}
             <button disabled={!beats.length} onClick={()=>animateBeats()}>Pulse scale on beats</button>
+            {selectedAsset?.kind==='video'&&<button disabled={!beats.length} onClick={animateBeatSpeed}>Ramp speed on nearby beats</button>}
             <label className="hv-field">Pulse effect on beats<select value="" disabled={!beats.length} onChange={event=>animateBeats(event.target.value)}>
               <option value="">Choose effect…</option>{selectedClip.effects?.filter(effect=>VIDEO_EFFECT_LOOKUP.has(effect.kind)).map(effect=>
                 <option key={effect.id} value={effect.id}>{VIDEO_EFFECT_LOOKUP.get(effect.kind)?.label}</option>)}</select></label>
@@ -1943,7 +2229,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
           <dt>Source files</dt><dd>Referenced media</dd></dl><p>Select a clip to edit its text, transform, audio, effects and animation. Use Canvas to change the project format.</p></div>}
         {!selectedClip&&<div className="hv-inspector-note">
           {isNativeMediaDesktop()&&<button disabled={busy} onClick={()=>void collectProject()}>Collect portable copy</button>}
-          Effects are non-destructive. The native MP4 renderer accepts supported effects and mixes audible tracks; unsupported effects stop export.</div>}
+          Your original media stays intact. Exports preserve the applied effects and mix audible tracks; missing media must be relinked first.</div>}
       </aside>
     </div>
     <div className="hv-timeline-resizer" role="separator" aria-label="Resize video timeline" aria-orientation="horizontal" aria-valuenow={Math.round(timelineHeight)} tabIndex={0}
@@ -1962,6 +2248,9 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
     <section ref={timelineSection} className="hv-timeline" aria-label="Video timeline" style={{flexBasis:timelineHeight===DEFAULT_STUDIO_LAYOUT.timeline?'clamp(270px, 35.2vh, 465px)':timelineHeight}}>
       <div className="hv-timeline-top">
         <div className="hv-timeline-primary" aria-label="Timeline editing controls">
+          <button type="button" aria-label="Add track" data-hint="Add a timeline track" aria-haspopup="menu"
+            aria-expanded={Boolean(trackMenu)} disabled={timeline.tracks.length>=MAX_VIDEO_TRACKS}
+            onClick={event=>setTrackMenu(event.currentTarget)}><Add/></button>
           <button aria-label="Select clips" aria-pressed={!panTimeline&&!rangeMode} data-hint="Select clips" onClick={()=>{setPanTimeline(false);setRangeMode(undefined);}}><NearMeOutlined/></button>
           <button aria-label="Pan timeline" aria-pressed={panTimeline} data-hint="Pan timeline" onClick={()=>{setPanTimeline(true);setRangeMode(undefined);}}><PanToolOutlined/></button>
           <button type="button" className="hv-box-select-tool" aria-label="Box select clips" aria-pressed={rangeMode==='box'}
@@ -1996,7 +2285,9 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
             value={Math.round(Math.log(zoom/.04)/Math.log(zoomMax/.04)*100)}
             onChange={event=>changeZoom(.04*(zoomMax/.04)**(event.target.valueAsNumber/100))}/>
           <button aria-label="Zoom in" data-hint="Zoom in" onClick={()=>changeZoom(zoomTimeline(zoom,1,project.fps))}>+</button>
-          <button data-hint="Fit selection" aria-label="Fit selection" disabled={!selection.length} onClick={fitSelection}><FitScreen/></button>
+          <button data-hint="Fit project" aria-label="Fit project" disabled={!total} onClick={fitProject}><FitScreen/></button>
+          <button data-hint="Fit selection" aria-label="Fit selection" disabled={!selection.length} onClick={fitSelection}><AspectRatio/></button>
+          <button data-hint="Zoom to playhead" aria-label="Zoom to playhead" disabled={!total} onClick={zoomToPlayhead}><CenterFocusStrong/></button>
         </div>
         <VideoTimelineOverview timeline={timeline} head={head} duration={Math.max(total,1/project.fps)} fps={project.fps} onScrub={setSliderScrubbing}
           viewStart={navigation.viewport.x/PX} viewDuration={navigation.viewport.width/PX}
@@ -2008,14 +2299,21 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       </div>
       {timelineTools&&<div className="hv-timeline-tools-popup" aria-label="Timeline tools">
         <div className="hv-timeline-actions">
+          <button disabled={!selectedExport} onClick={()=>{
+            if(selectedExport){setRangeMode(undefined);setRange({start:selectedExport.start,end:selectedExport.end});}
+          }}>Mark selected clips</button>
+          {markedRange&&range&&<>
+            <button onClick={()=>seekTo(range.start)}>Go to In</button><button onClick={()=>seekTo(range.end)}>Go to Out</button>
+            <button onClick={previewMarkedRange} disabled={playing||range.end<=range.start}>Play marked range</button>
+          </>}
           <button onClick={()=>{setTimelineTools(false);setPlaying(false);setEditorialOpen(true);}}>Editing tools</button>
           <button onClick={()=>setPreferencesOpen('commands')} data-hint="Find commands and edit shortcuts (Ctrl+K)">Commands</button>
           <button onClick={()=>setPreferencesOpen('layout')}>Workspace</button>
           <button disabled={!selectedClip} onClick={()=>runCommand('trimIn')}>Trim start to playhead</button>
           <button disabled={!selectedClip} onClick={()=>runCommand('trimOut')}>Trim end to playhead</button>
           <button data-hint="Add title" onClick={insertTitle}><TextFields fontSize="small"/> Text</button>
-          <button data-hint="Add video track" disabled={timeline.tracks.length>=24} onClick={()=>commit(newTrack(timeline,'video'))}><Add fontSize="small"/> Video</button>
-          <button data-hint="Add audio track" disabled={timeline.tracks.length>=24} onClick={()=>commit(newTrack(timeline,'audio'))}><Add fontSize="small"/> Audio</button>
+          <button data-hint="Add video track" disabled={timeline.tracks.length>=MAX_VIDEO_TRACKS} onClick={()=>commit(newTrack(timeline,'video'))}><Add fontSize="small"/> Video</button>
+          <button data-hint="Add audio track" disabled={timeline.tracks.length>=MAX_VIDEO_TRACKS} onClick={()=>commit(newTrack(timeline,'audio'))}><Add fontSize="small"/> Audio</button>
           <button data-hint="Add an adjustment layer above the visual tracks" onClick={insertAdjustment}>Adjustment layer</button>
           <span className="hv-tb-sep"/>
           <button data-hint="Copy selected clips (Ctrl+C)" disabled={!selection.length} onClick={copySelection}>Copy</button>
@@ -2120,7 +2418,10 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
               {collapsed.includes(track.folder)?'▸':'▾'} {track.folder}</button>
           </div>}
           {(!track.folder||!collapsed.includes(track.folder))&&<div className="hv-track" data-track-id={track.id}
-            data-kind={track.kind} data-primary={track.id===primaryVideo||undefined}>
+            data-ripple-track={rippleTrims&&track.syncLock&&!track.locked?true:undefined}
+            data-kind={track.kind} data-primary={track.id===primaryVideo||undefined} data-collapsed={track.collapsed||undefined}
+            style={{...(track.collapsed||track.height?{'--lane-height':`${track.collapsed?32:track.height}px`}:{}),
+              ...(track.color?{'--hv-track-color':track.color}:{})} as CSSProperties}>
           <div className="hv-track-name" onContextMenu={event=>openContext(event,track)}>
             <div className="hv-track-controls">
               <button data-hint={track.kind==='audio'?(track.muted?'Unmute track':'Mute track'):(track.muted?'Show track':'Hide track')}
@@ -2140,6 +2441,19 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
               }} onKeyDown={event=>{if(event.key==='Enter')event.currentTarget.blur();}}/>
             <div className="hv-track-secondary"><button aria-label={`Sync lock for ${track.name} track`} data-hint={track.syncLock?'Turn sync lock off':'Sync this track to ripple edits'} aria-pressed={!!track.syncLock}
               onClick={()=>commit({...timeline,tracks:timeline.tracks.map(t=>t.id===track.id?{...t,syncLock:!t.syncLock}:t)})}>↔</button>
+              <button type="button" className="hv-track-drag" disabled={track.locked} aria-label={`Move ${track.name} track`}
+                data-hint="Drag to reorder tracks, or use Up and Down" onPointerDown={event=>{
+                  if(event.button===0)event.currentTarget.setPointerCapture(event.pointerId);
+                }} onPointerUp={event=>{
+                  const target=document.elementFromPoint(event.clientX,event.clientY)?.closest<HTMLElement>('[data-track-id]');
+                  const to=timeline.tracks.findIndex(row=>row.id===target?.dataset.trackId);
+                  const moved=moveVideoTrack(timeline,track.id,to);if(moved!==timeline)commit(moved);
+                }} onKeyDown={event=>{
+                  if(event.key!=='ArrowUp'&&event.key!=='ArrowDown')return;
+                  event.preventDefault();event.stopPropagation();
+                  const moved=moveVideoTrack(timeline,track.id,index+(event.key==='ArrowUp'?-1:1));
+                  if(moved!==timeline)commit(moved);
+                }}>⠿</button>
               <select className="hv-track-order" aria-label={`Reorder ${track.name} track`} disabled={track.locked} value="" onChange={event=>{
                 const tracks=[...timeline.tracks],index=tracks.indexOf(track),target=index+Number(event.target.value);
                 if (target<0||target>=tracks.length)return;
@@ -2155,7 +2469,8 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
             onPointerUp={event=>{if(!selectionEnd(event))navigation.pointerHandlers.onPointerUp(event);}}
             onPointerCancel={event=>{if(!selectionEnd(event))navigation.pointerHandlers.onPointerCancel(event);}}
             onLostPointerCapture={event=>{if(!selectionEnd(event))navigation.pointerHandlers.onLostPointerCapture(event);}}>
-            {(clipsByTrack.get(track.id)??[]).filter(c=>drag?.ids.includes(c.id)||c.start+c.duration>=visibleStart&&c.start<=visibleEnd).map(clip=>{
+            {!track.collapsed&&(!visibleTrackBodies||visibleTrackBodies.has(track.id)||drag?.targetTrackId===track.id)&&
+              (clipsByTrack.get(track.id)??[]).filter(c=>drag?.ids.includes(c.id)||c.start+c.duration>=visibleStart&&c.start<=visibleEnd).map(clip=>{
               const asset=assetOf(clip);
               const active=drag&&(drag.edge==='move'?drag.ids.includes(clip.id):drag.id===clip.id);
               const offset=active?(drag.edge==='move'?drag.delta:drag.edge==='left'?drag.delta:0):0;
@@ -2200,13 +2515,19 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
               <span key={(span.to??span.from)!.id+':'+span.transition.placement} className="hv-transition-strip"
                 style={{left:span.start*PX,width:Math.max(5,(span.end-span.start)*PX)}}
                 aria-hidden="true"><VideoTransitionGlyph/></span>)}
+            {!drag&&audioCutSpans.filter(cut=>cut.to.trackId===track.id&&cut.to.start+cut.after>=visibleStart&&
+              cut.to.start-cut.before<=visibleEnd&&cut.before+cut.after>=.001&&
+              (cut.to.audioCrossfadeIn?.previous===cut.from.id||selectedIds.has(cut.from.id)||selectedIds.has(cut.to.id)))
+              .map(cut=><VideoAudioCrossfadeHandle key={cut.to.id} cut={cut} zoom={PX} disabled={track.locked}
+                onEdit={(duration,preview)=>updateAudioCrossfade(cut.to.id,duration,preview)}
+                onEnd={cancel=>cancel?cancelGesture():finishGesture()}/>)}
             {libraryDrag.hover?.target?.trackId===track.id&&libraryDrag.hover.target.transition&&(()=>{
               const place=libraryDrag.hover.target.transition;
               return <span className="hv-transition-strip is-preview" style={{left:place.start*PX,width:Math.max(12,(place.end-place.start)*PX)}}
                 aria-hidden="true"><VideoTransitionGlyph/><span>{place.placement==='middle'?'Split and transition':place.placement==='cut'?'At cut':place.placement==='start'?'Clip start':'Clip end'}</span></span>;
             })()}
           </div></div>}
-          {keyLanesOpen&&selectedClip?.trackId===track.id&&(!track.folder||!collapsed.includes(track.folder))&&
+          {keyLanesOpen&&selectedClip?.trackId===track.id&&!track.collapsed&&(!track.folder||!collapsed.includes(track.folder))&&
             <VideoKeyframeLanes key={selectedClip.id} clip={selectedClip} fps={project.fps} zoom={PX} width={viewportWidth} head={head}
               visibleStart={visibleStart} visibleEnd={visibleEnd} locked={!!track.locked}
               onChange={updateClip} onSeek={seekTo} onCommit={finishGesture} onCancel={cancelGesture}/>}
@@ -2223,6 +2544,7 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         </div></div>
     </section>
     <div className="hv-statusbar">
+      {selectionSummary&&<span className="hv-selection-summary">{selectionSummary}</span>}
       <span className="hv-status-format" data-hint={`${project.width} × ${project.height} · ${capabilities?.backend??'Checking media'}`}>
         <MonitorOutlined/> {project.height}p · {project.fps} fps
       </span>
@@ -2261,7 +2583,32 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       }}/>}
     {preferencesOpen&&<VideoWorkspacePreferences commands={preferencesOpen==='commands'} value={preferences} onChange={changePreferences}
       onRun={command=>{setPreferencesOpen(undefined);runCommand(command);}} onClose={()=>setPreferencesOpen(undefined)}
+      onLayout={mode=>{if(mode)setInspectorPage(mode==='mix'?'Audio':mode==='color'?'Adjust':'Video');}}
+      actions={[
+        {id:'layout',label:'Workspace layout',keywords:'cut mix color panels',run:()=>setPreferencesOpen('layout')},
+        {id:'zoom-to-selection',label:'Fit selection',keywords:'zoom timeline',disabled:!selection.length,run:fitSelection},
+        {id:'fit-project',label:'Fit project',keywords:'zoom timeline full duration',disabled:!total,run:fitProject},
+        {id:'zoom-playhead',label:'Zoom to playhead',keywords:'focus timeline cursor',disabled:!total,run:zoomToPlayhead},
+        {id:'edit-frame',label:'Edit frame as image',keywords:'thumbnail image editor still',disabled:!onEditFrame||frameSaving||!total,run:()=>void editPlayheadFrame()},
+        {id:'keyframes',label:'Open keyframe lanes',keywords:'animation graph',disabled:!selectedClip,run:()=>setKeyLanesOpen(true)},
+        {id:'loop',label:'Toggle playback loop',disabled:!total,run:toggleLoop},
+        {id:'mark-in',label:'Mark In at playhead',disabled:!total,run:()=>markTimelineRange('start')},
+        {id:'mark-out',label:'Mark Out at playhead',disabled:!total,run:()=>markTimelineRange('end')},
+        {id:'clear-range',label:'Clear In/Out',disabled:!timelineSpan,run:clearTimelineRange},
+        {id:'add-title',label:'Add title',keywords:'text overlay',run:insertTitle},
+        {id:'transcript-edit',label:'Edit from transcript',keywords:'remove silence captions ripple',disabled:!timeline.clips.length,run:()=>openTranscript()},
+        {id:'aspect-review',label:'Compare widescreen and vertical',keywords:'aspect review reframing shorts caption safe area',
+          disabled:!rootTimeline.clips.length||compoundPath.length>0,run:openAspectReview},
+        {id:'export',label:'Export video',keywords:'render MP4 delivery',disabled:!timeline.clips.length,run:exportVideo},
+        {id:'publish',label:'Open Publishing',keywords:'chapters metadata',run:()=>{setPlaying(false);setPublishingOpen(true);}},
+      ]}
       onMonitor={isNativeMediaDesktop()?()=>{void openMonitor().then(()=>setPreferencesOpen(undefined)).catch(error=>setError(String(error)));}:undefined}/>}
+    <Menu open={Boolean(trackMenu)} anchorEl={trackMenu} onClose={()=>setTrackMenu(null)}>
+      <MenuItem onClick={()=>{commit(newTrack(timeline,'video'));setTrackMenu(null);}}>Add video track</MenuItem>
+      <MenuItem onClick={()=>{commit(newTrack(timeline,'audio'));setTrackMenu(null);}}>Add audio track</MenuItem>
+      <MenuItem onClick={()=>{commit(newTrack(timeline,'title','text'));setTrackMenu(null);}}>Add graphics or title track</MenuItem>
+      <MenuItem onClick={()=>{commit(newTrack(timeline,'title','captions'));setTrackMenu(null);}}>Add caption track</MenuItem>
+    </Menu>
     <Menu open={!!contextMenu} onClose={()=>setContextMenu(undefined)} anchorReference="anchorPosition"
       anchorPosition={contextMenu?{left:contextMenu.x,top:contextMenu.y}:undefined}>
       {contextMenu?.clip&&<MenuItem disabled={contextMenu.track.locked} onClick={()=>contextAction(()=>{
@@ -2271,6 +2618,9 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
       })}>Split here</MenuItem>}
       {contextMenu?.clip?.assetId&&<MenuItem disabled={contextMenu.track.locked||!!contextMenu.clip.linkId}
         onClick={()=>contextAction(()=>setReplaceId(contextMenu.clip!.id))}>Replace footage…</MenuItem>}
+      {contextMenu?.clip&&(contextMenu.clip.audioCrossfadeIn||audioCutSpans.some(cut=>cut.to.id===contextMenu.clip!.id&&cut.before+cut.after>=.001))&&
+        <MenuItem disabled={contextMenu.track.locked} onClick={()=>contextAction(()=>updateAudioCrossfade(contextMenu.clip!.id,
+          contextMenu.clip!.audioCrossfadeIn?0:.25))}>{contextMenu.clip.audioCrossfadeIn?'Remove audio crossfade':'Add audio crossfade at start'}</MenuItem>}
       {contextMenu?.clip&&<MenuItem onClick={()=>contextAction(()=>{
         setAttributeSource(contextMenu.clip);setNotice('Clip settings copied. Select the destination clips and open Paste settings.');
       })}>Copy clip settings</MenuItem>}
@@ -2279,6 +2629,35 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         const next=loopSpan(timeline,[contextMenu.clip!.id],undefined,project.fps);
         if(next){setLoop(next);seekTo(next.start);}
       })}>Loop this clip</MenuItem>}
+      {contextMenu?.clip&&selection.length>1&&<MenuItem disabled={contextMenu.track.locked}
+        onClick={()=>contextAction(()=>commit(groupVideoClips(timeline,selection)))}>Group selected clips</MenuItem>}
+      {contextMenu?.clip?.groupId&&<MenuItem disabled={contextMenu.track.locked}
+        onClick={()=>contextAction(()=>commit(groupVideoClips(timeline,[contextMenu.clip!.id],true)))}>Ungroup clips</MenuItem>}
+      {contextMenu?.clip?.linkId&&(['audio','video'] as const).flatMap(kind=>(['left','right'] as const).map(edge=>
+        <MenuItem key={`${kind}-${edge}`} onClick={()=>contextAction(()=>{
+          const next=trimLinkedBoundary(timeline,contextMenu.clip!.id,kind,edge,head,project.fps);
+          if(next!==timeline)commit(next);else setNotice('Move the playhead within the source handles of the unlocked linked clip.');
+        })}>Trim {kind} {edge==='left'?'start':'end'} to playhead</MenuItem>))}
+      {contextMenu&&!contextMenu.clip&&<MenuItem disabled={timeline.tracks.length>=MAX_VIDEO_TRACKS}
+        onClick={()=>contextAction(()=>{try{commit(duplicateVideoTrack(timeline,contextMenu.track.id));}catch(error){setError(String(error));}})}>Duplicate track</MenuItem>}
+      {contextMenu&&!contextMenu.clip&&<MenuItem disabled={contextMenu.track.locked}
+        onClick={()=>contextAction(()=>commit(deleteVideoTrack(timeline,contextMenu.track.id)))}>Delete track</MenuItem>}
+      {contextMenu&&!contextMenu.clip&&<MenuItem disabled={contextMenu.track.locked}
+        onClick={()=>contextAction(()=>commit(updateVideoTrack(timeline,contextMenu.track.id,{collapsed:!contextMenu.track.collapsed})))}>
+        {contextMenu.track.collapsed?'Expand track':'Collapse track'}</MenuItem>}
+      {contextMenu&&!contextMenu.clip&&[44,66,108].map((height,index)=><MenuItem key={height} disabled={contextMenu.track.locked}
+        onClick={()=>contextAction(()=>commit(updateVideoTrack(timeline,contextMenu.track.id,{height,collapsed:false})))}>
+        {['Compact height','Standard height','Tall height'][index]}</MenuItem>)}
+      {contextMenu&&!contextMenu.clip&&contextMenu.track.kind==='audio'&&<MenuItem
+        onClick={()=>contextAction(()=>commit({...timeline,tracks:timeline.tracks.map(track=>track.id===contextMenu.track.id?{...track,audioSolo:!track.audioSolo}:track)}))}>
+        {contextMenu.track.audioSolo?'Unsolo audio track':'Solo audio track'}</MenuItem>}
+      {contextMenu&&!contextMenu.clip&&contextMenu.track.kind!=='title'&&<MenuItem onClick={()=>contextAction(()=>{
+        setPlaying(false);setAudioTrackId(contextMenu.track.id);
+      })}>Track audio and automation…</MenuItem>}
+      {contextMenu&&!contextMenu.clip&&contextMenu.track.kind!=='title'&&(['dialogue','game','music'] as const).map(stem=>
+        <MenuItem key={stem} selected={(contextMenu.track.audioStem??(contextMenu.track.purpose==='dialogue'?'dialogue':'game'))===stem}
+          disabled={contextMenu.track.locked} onClick={()=>contextAction(()=>commit(updateVideoTrack(timeline,contextMenu.track.id,{audioStem:stem})))}>
+          {stem==='dialogue'?'Dialogue':stem==='music'?'Music':'Game / other'} stem</MenuItem>)}
       {contextMenu&&!contextMenu.clip&&gapAt(timeline,contextMenu.track.id,contextMenu.time)&&
         <MenuItem disabled={contextMenu.track.locked} onClick={()=>contextAction(()=>commit(closeGap(timeline,contextMenu.track.id,contextMenu.time)))}>Close gap</MenuItem>}
       {contextMenu?.clip&&VIDEO_LABEL_COLORS.map((color,index)=><MenuItem key={color} disabled={contextMenu.track.locked}
@@ -2289,6 +2668,16 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
         setFolderName(contextMenu.track.folder??'');setFolderTarget(contextMenu.track);
       })}>Set track folder…</MenuItem>}
     </Menu>
+    {transcript&&<VideoTranscriptEditor timeline={transcript.timeline} trackId={transcript.trackId} width={project.width} height={project.height}
+      fps={project.fps} head={head} range={transcript.range} sources={sources} onSeek={seekTo} onClose={()=>setTranscript(undefined)} onApply={applyTranscript}/>}
+    {aspectReview!==undefined&&project.timeline&&<VideoAspectReview project={project} head={aspectReview}
+      onClose={()=>setAspectReview(undefined)} onCreate={createAspect} onEdit={editAspect} onOpen={openAspectSequence}/>}
+    {audioTrack&&<VideoTrackAudioControls key={audioTrack.id} track={audioTrack} timeline={timeline} head={head} duration={total}
+      fps={project.fps} sources={sources} onSeek={seekTo} onClose={()=>{finishGesture();setAudioTrackId(undefined);}} onCommit={finishGesture}
+      onChange={(patch,preview)=>{
+        const updated={...timeline,tracks:timeline.tracks.map(track=>track.id===audioTrack.id&&!track.locked?{...track,...patch}:track)};
+        if(preview)previewTimeline(updated);else commit(updated);
+      }}/>}
     {starter&&<StartFromFootage assets={timeline.assets.filter(asset=>!offline[asset.id]&&!asset.sticker)} sources={sources}
       onClose={()=>setStarter(false)} onStart={startEdit} onImport={()=>{
         importMode.current='media';
@@ -2343,9 +2732,28 @@ export default function VideoWorkspace({project,onChange,onOpenCopy,onHistoryCha
           clips:[...timeline.clips.filter(clip=>clip!==soundtrack.original),...soundtrack.parts]});
         setSelection(soundtrack.parts.map(clip=>clip.id));setSoundtrack(undefined);seekTo(soundtrack.span.start);
       }}/>}
+    {publishingOpen&&<VideoPublishingDialog key={`${project.id}:${sequenceId}`} name={project.sequence?`${project.name} - ${project.sequence.name}`:project.name}
+      timeline={timeline} width={project.width} height={project.height} range={markedRange?range:undefined}
+      initial={Object.hasOwn(project.publishing??{},sequenceId)?project.publishing?.[sequenceId]:undefined}
+      onClose={()=>setPublishingOpen(false)} onSave={draft=>{
+        const current=latestModel.current.project;
+        if(current.id!==project.id||(current.sequence?.id??'main')!==sequenceId)return;
+        commitProject({...current,publishing:{...current.publishing,[sequenceId]:draft}});
+        setPublishingOpen(false);
+      }}/>}
     <VideoEditorExportOverlay open={exportOpen} name={project.sequence?`${project.name} - ${project.sequence.name}`:project.name}
-      width={project.width} height={project.height} fps={project.fps} timeline={timeline} jobs={jobs.jobs} recent={exports}
-      onClose={()=>setExportOpen(false)} onQueue={queueExports} onCancel={jobs.cancel}
+      width={project.width} height={project.height} fps={project.fps} timeline={timeline} jobs={jobs.jobs} recent={exports} ranges={deliveryRanges}
+      onClose={()=>setExportOpen(false)} onQueue={queueExports} onCancel={jobs.cancel} onRetry={jobs.retry}
+      delivery={delivery} onAdvanced={()=>{setExportOpen(false);setAdvancedDelivery(true);}}
       issues={issues} onReview={issue=>{setExportOpen(false);seekTo(issue.time);if(issue.clipId)setSelected(issue.clipId);}}/>
+    <VideoExportDialog open={advancedDelivery} name={project.name} width={project.width} height={project.height} fps={project.fps}
+      ranges={deliveryRanges} sequences={project.sequences} credits={recordingCredits(timeline.assets.flatMap(asset=>asset.credit?[asset.credit]:[]))} initialAdvanced
+      onClose={()=>setAdvancedDelivery(false)} issues={issues}
+      onReview={issue=>{setAdvancedDelivery(false);seekTo(issue.time);if(issue.clipId)setSelected(issue.clipId);}}
+      onQueue={requests=>{const id=queueExports(requests),request=requests[0];
+        const source=project.sequences?.find(sequence=>sequence.id===request.sequenceId)?.scene??timeline;
+        setDelivery({id,path:request.outputPath,format:request.format,width:request.width,height:request.height,fps:request.fps,
+          duration:request.range?request.range.end-request.range.start:durationOf(source)});
+        setAdvancedDelivery(false);setExportOpen(true);}}/>
   </main>;
 }
